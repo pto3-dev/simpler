@@ -1082,7 +1082,7 @@ void ChipSwimlaneCollector::on_handoff_retired(const profiling_common::RetiredHa
     if (epoch != 0 && retained_ready_.load(std::memory_order_acquire)) {
         for (size_t i = 0; i < active_epoch_limit_; i++) {
             EpochBucket &bucket = retained_runs_[i];
-            std::lock_guard<std::mutex> lk(bucket.loss_mu);
+            std::scoped_lock lk(bucket.loss_mu);
             // Generation and authority are read as one pair: a slot that has
             // been released holds no run, so its stale identity may not be
             // matched even by the epoch that once owned it.
@@ -1139,7 +1139,7 @@ void ChipSwimlaneCollector::on_handoff_retired(const profiling_common::RetiredHa
 
 bool ChipSwimlaneCollector::charge_unattributable_handoff() {
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         if (!ever_retained_.load(std::memory_order_relaxed)) {
             // Counted under the lock the first activation also holds, so this
             // increment is either erased by that activation's clear or is not
@@ -2764,6 +2764,10 @@ int ChipSwimlaneCollector::finalize(
     // never went through release_owned_buffers. clear_mappings() std::free's
     // them. No-op on SVM (host_ptr == dev_ptr, nothing in malloc_shadows_).
     // Matches PMU / DepGen finalize.
+    const auto unclaimed = manager_.unclaimed_allocation_bases();
+    if (!unclaimed.empty()) {
+        LOG_ERROR("Profiler teardown leaves %zu mapped allocation(s), first=%p", unclaimed.size(), unclaimed.front());
+    }
     manager_.clear_mappings();
     // shm_host_ aliases freed device/host memory now; null it so is_initialized()
     // reports false, the dtor's "destroyed without finalize()" warning stays
@@ -2943,7 +2947,7 @@ bool ChipSwimlaneCollector::set_retained_epoch_limit(size_t limit) {
         // Nothing may be held even if the three tests above were somehow
         // passed by a collector torn down out of order: a slot that is not
         // Free owns records, an identity and possibly a cut.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         for (const auto &bucket : retained_runs_) {
             if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
                 LOG_ERROR("ChipSwimlane: retained epoch limit cannot change while a run is held");
@@ -3056,7 +3060,7 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output
         // and against runs that never saw them. It happens exactly once -- the
         // latch guards it -- so no later disable and re-enable can erase a loss
         // recorded under retention.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         if (!ever_retained_.load(std::memory_order_relaxed)) {
             unattributable_handoffs_.store(0, std::memory_order_relaxed);
             ever_retained_.store(true, std::memory_order_release);
@@ -3099,7 +3103,7 @@ void ChipSwimlaneCollector::start_run_writer() {
 void ChipSwimlaneCollector::stop_run_writer() {
     if (!writer_thread_.joinable()) return;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         writer_running_.store(false, std::memory_order_release);
         progress_++;
     }
@@ -3114,7 +3118,7 @@ void ChipSwimlaneCollector::finish_retained_runs() {
     // shards' acknowledgement, and those are still running. `stop()` joins the
     // writer; `finalize()` frees.
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         close_watermark_.store(UINT64_MAX, std::memory_order_release);
         progress_++;
     }
@@ -3181,7 +3185,7 @@ void ChipSwimlaneCollector::publish_fatal(const char *reason) {
         // The flag is published under the same mutex a capacity or flush waiter
         // holds across its check and its wait, so a fatal cannot land in the
         // window between them and leave that waiter asleep for good.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         if (!fatal_.load(std::memory_order_relaxed)) {
             fatal_.store(true, std::memory_order_release);
             first = true;
@@ -3229,7 +3233,7 @@ void ChipSwimlaneCollector::set_fatal(const std::string &reason) { publish_fatal
 void ChipSwimlaneCollector::note_transport_progress() {
     if (!retained_ready_.load(std::memory_order_acquire)) return;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         progress_++;
     }
     retained_cv_.notify_all();
@@ -3430,7 +3434,7 @@ bool ChipSwimlaneCollector::run_begin(
             // the predecessor before the reset or fails the identity check
             // after it. There is no state in which it can add to the
             // successor's figures.
-            std::lock_guard<std::mutex> loss_lk(bucket.loss_mu);
+            std::scoped_lock loss_lk(bucket.loss_mu);
             bucket.loss_epoch = run_epoch;
             bucket.loss_state = LossState::Open;
             bucket.transport_retired = 0;
@@ -3651,7 +3655,7 @@ void ChipSwimlaneCollector::run_close(uint64_t run_epoch, uint32_t bank_index, b
     }
 
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         bucket.target_installed = true;
         bucket.closed_at = std::chrono::steady_clock::now();
         uint64_t watermark = close_watermark_.load(std::memory_order_acquire);
@@ -3667,7 +3671,7 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
     if (!retained_ready_.load(std::memory_order_acquire)) return true;
     size_t slot = 0;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         const int found = find_run_slot(run_epoch);
         // No slot under this identity: the admission never happened, so there
         // is nothing of this run's to withdraw and nothing of anyone else's
@@ -3754,7 +3758,7 @@ void ChipSwimlaneCollector::refresh_retained_run_view(int collector_shard) {
     if (collector_shard < 0 || static_cast<size_t>(collector_shard) >= shard_views_.size()) return;
     ShardEpochView view;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
             const int state = retained_runs_[slot].state.load(std::memory_order_acquire);
             if (state != static_cast<int>(EpochState::Admitting)) continue;
@@ -3776,7 +3780,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
         // collector does not hold, whether it was sealed and published or
         // withdrawn before it ever launched. Taken in its own scope so the
         // leaf lock is never held while `retained_mu_` is acquired below.
-        std::lock_guard<std::mutex> loss_lk(bucket.loss_mu);
+        std::scoped_lock loss_lk(bucket.loss_mu);
         bucket.loss_state = LossState::Free;
         bucket.loss_epoch = 0;
         bucket.transport_retired = 0;
@@ -3794,7 +3798,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
     // Published under `retained_mu_` so an admission waiting for capacity cannot
     // miss the transition between its scan and its wait.
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         bucket.state.store(static_cast<int>(EpochState::Free), std::memory_order_release);
         progress_++;
     }
@@ -3908,7 +3912,7 @@ bool ChipSwimlaneCollector::seal_and_publish_run(size_t slot, simpler::dfx::runs
         // Snapshot and seal in one critical section: a charge that already holds
         // `loss_mu` is included in these figures, and one that arrives after is
         // refused rather than changing a run whose artifact is being written.
-        std::lock_guard<std::mutex> loss_lk(bucket.loss_mu);
+        std::scoped_lock loss_lk(bucket.loss_mu);
         data.collection.transport_retired = bucket.transport_retired;
         data.collection.transport_retired_records = bucket.transport_retired_records;
         bucket.loss_state = LossState::Sealed;
@@ -4011,7 +4015,7 @@ void ChipSwimlaneCollector::service_retained_runs() {
         if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) continue;
         bool ready = false;
         {
-            std::lock_guard<std::mutex> lk(retained_mu_);
+            std::scoped_lock lk(retained_mu_);
             ready = bucket.target_installed;
         }
         if (!ready) continue;
@@ -4062,7 +4066,7 @@ void ChipSwimlaneCollector::writer_main() {
     while (writer_running_.load(std::memory_order_acquire)) {
         uint64_t seen = 0;
         {
-            std::lock_guard<std::mutex> lk(retained_mu_);
+            std::scoped_lock lk(retained_mu_);
             seen = progress_;
         }
         try {
@@ -4127,7 +4131,7 @@ bool ChipSwimlaneCollector::flush_retained_runs(int timeout_ms, std::string *err
     // anything leaves no per-epoch row, and a promised file does not exist.
     if (fatal_.load(std::memory_order_acquire)) {
         if (error != nullptr) {
-            std::lock_guard<std::mutex> lk(retained_mu_);
+            std::scoped_lock lk(retained_mu_);
             *error = "chip swimlane collector is fatal: " + fatal_reason_ + "; " + run_errors_.report();
         }
         return false;
@@ -4152,7 +4156,7 @@ bool ChipSwimlaneCollector::can_admit_retained_run() const {
     // that moves them, so the answer describes a state this collector was
     // actually in. A free bucket alone proves neither of the other two, and a
     // fatal collector refuses admission however much capacity it has.
-    std::lock_guard<std::mutex> lk(retained_mu_);
+    std::scoped_lock lk(retained_mu_);
     if (!retained_ready_.load(std::memory_order_acquire)) return false;
     if (fatal_.load(std::memory_order_acquire)) return false;
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {

@@ -197,6 +197,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     // run publishes the reference and never the contents. Both are zero until a
     // bind names a callable; a func_id at or past the length is unmapped.
     uint64_t callable_table_addr_;
+    uint64_t callable_entry_table_addr_;
     uint32_t callable_table_len_;
 
     // Serial orchestrator -> scheduler start control.
@@ -564,3 +565,6 @@ enum class LaunchEntryArgsVerdict : int32_t {
 LaunchEntryArgsVerdict classify_launch_entry_args(
     const Runtime &rt, uint32_t source, uint32_t offset, uint32_t tensor_count, uint32_t scalar_count
 );
+
+void *runtime_replay_metadata_target(const Runtime &rt);
+size_t runtime_replay_metadata_bytes(const Runtime &rt);

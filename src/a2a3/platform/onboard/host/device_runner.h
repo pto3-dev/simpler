@@ -107,6 +107,13 @@ public:
     ) override;
     LaunchOutcome launch_execution(std::unique_ptr<PreparedExecution> prepared, LaunchPermit permit) override;
     void abandon_prepared_execution(PreparedExecution &prepared) noexcept override;
+    int prepare_direct_execution(PreparedExecution &prepared) override;
+    int enqueue_reusable_execution(PreparedExecution &prepared, void *stream) override;
+    int finish_reusable_execution(PreparedExecution &prepared) override;
+    int prepare_reusable_execution(PreparedExecution &prepared, bool capture);
+    int prepare_graph_execution(PreparedExecution &prepared) override;
+    int enqueue_graph_execution(PreparedExecution &prepared, void *stream) override;
+    int finish_graph_execution(PreparedExecution &prepared) override;
     int poll_execution(const ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
@@ -222,6 +229,21 @@ public:
 private:
     int finalize_impl() override;
 
+    struct ReusableEvents {
+        rtEvent_t start{nullptr};
+        rtEvent_t start_cpu{nullptr};
+        bool capture{true};
+        rtEvent_t aicore_done{nullptr};
+        rtEvent_t aicpu_done{nullptr};
+        rtStream_t consumer{nullptr};
+        void *reset_image{nullptr};
+        void *metadata_reset_image{nullptr};
+        void *metadata_reset_target{nullptr};
+        size_t metadata_reset_bytes{0};
+        void *aicpu_payload{nullptr};
+        size_t aicpu_payload_bytes{0};
+    };
+    std::unordered_map<PreparedExecution *, ReusableEvents> reusable_events_;
     // Most lifecycle state (device_id_, block_dim_, cores_per_blockdim_,
     // executor + dispatcher bytes, aicore_bin_handle_,
     // load_aicpu_op_, mem_alloc_, the three DeviceArenas + their cached

@@ -778,6 +778,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
 
             // Wire scheduler context to the newly created RuntimeContext before
             // releasing scheduler threads from runtime_init_ready_.
+            rt->scheduler.static_sched_threads = sched_thread_num_ > 0 ? sched_thread_num_ : aicpu_thread_num_;
             sched_ctx_.bind_runtime(rt);
         }
 
@@ -823,7 +824,31 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             (*p_bind)(rt);
         }
         rt_scope_begin(rt);
-        (*p_func)(orch_args_cached_);
+        // An empty submit result after a fatal scheduler/orchestrator error can
+        // trigger a generated get_ref assertion. Keep that exception inside the
+        // orchestration boundary so the original error survives normal teardown.
+        try {
+            (*p_func)(orch_args_cached_);
+        } catch (const std::exception &error) {
+            const int32_t original_status = read_runtime_status(runtime);
+            LOG_ERROR("Orchestration exception: original_status=%d what=%s", original_status, error.what());
+            auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+            if (header != nullptr && read_runtime_status(runtime) == 0) {
+                int32_t expected = SIMPLER_ERROR_NONE;
+                header->orch_error_code.compare_exchange_strong(
+                    expected, SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_acq_rel
+                );
+            }
+        } catch (...) {
+            LOG_ERROR("Orchestration non-standard exception: original_status=%d", read_runtime_status(runtime));
+            auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+            if (header != nullptr && read_runtime_status(runtime) == 0) {
+                int32_t expected = SIMPLER_ERROR_NONE;
+                header->orch_error_code.compare_exchange_strong(
+                    expected, SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_acq_rel
+                );
+            }
+        }
         rt_scope_end(rt);
 
 #if SIMPLER_DFX

@@ -1085,6 +1085,8 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
             // Every core, not just the AIV pair the sub_block_id loop above walks:
             // an AIC kernel bypasses L2 on the same terms as an AIV one.
             dp.global_context.l2_cache_offset = get_dev_l2_cache_offset();
+            dp.global_context.callable_entry_table = runtime->dev.callable_entry_table_addr_;
+            dp.global_context.callable_entry_count = runtime->dev.callable_table_len_;
             dp.args[PAYLOAD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<uint64_t>(&dp.local_context);
             dp.args[PAYLOAD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<uint64_t>(&dp.global_context);
         }

@@ -41,6 +41,7 @@ Runtime::Runtime() {
     dev.prebuilt_runtime_offset_ = 0;
 
     dev.callable_table_addr_ = 0;
+    dev.callable_entry_table_addr_ = 0;
     dev.callable_table_len_ = 0;
 
     host_.orch_args_storage_.clear();
@@ -102,6 +103,7 @@ void Runtime::set_callable_tables(
     host_.callable_table_host_ = host_view;
     host_.callable_entry_table_addr_ = entry_table_addr;
     dev.callable_table_addr_ = object_table_addr;
+    dev.callable_entry_table_addr_ = entry_table_addr;
     dev.callable_table_len_ = len;
 }
 
@@ -109,6 +111,7 @@ void Runtime::clear_callable_tables() {
     host_.callable_table_host_ = nullptr;
     host_.callable_entry_table_addr_ = 0;
     dev.callable_table_addr_ = 0;
+    dev.callable_entry_table_addr_ = 0;
     dev.callable_table_len_ = 0;
 }
 
@@ -137,3 +140,6 @@ size_t runtime_device_extent_size(const Runtime &) { return Runtime::device_exte
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &) { return LaunchEntryArgsPlan{}; }
 
 uint32_t runtime_graph_section_bytes(const Runtime &rt) { return rt.get_graph_section_bytes(); }
+
+void *runtime_replay_metadata_target(const Runtime &rt) { return rt.replay_metadata_target(); }
+size_t runtime_replay_metadata_bytes(const Runtime &rt) { return rt.replay_metadata_bytes(); }

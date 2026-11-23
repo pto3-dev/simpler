@@ -160,7 +160,7 @@ struct CollectionVerdict {
 class ErrorSummary {
 public:
     void record(uint64_t epoch, Verdict v, const char *detail) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         switch (v) {
         case Verdict::Published:
             published_++;
@@ -203,7 +203,7 @@ public:
      * what makes it visible, not the epoch.
      */
     void record_fatal(const char *detail) {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         fatal_++;
         if (fatal_msg_[0] == '\0' && detail != nullptr) {
             std::snprintf(fatal_msg_, sizeof(fatal_msg_), "%s", detail);
@@ -212,13 +212,13 @@ public:
     }
 
     bool has_error() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return error_recorded_;
     }
 
     /** One bounded line for a flush or close failure. Never empty on error. */
     std::string report() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         char buf[kErrorMsgBytes * 3];
         int n = std::snprintf(
             buf, sizeof(buf),
@@ -247,11 +247,11 @@ public:
     }
 
     uint64_t published_count() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return published_ + partial_ + unknown_;
     }
     uint64_t highest_published() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return highest_published_;
     }
 
@@ -266,7 +266,7 @@ public:
         uint64_t fatal{0};
     };
     Counts counts() const {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::scoped_lock lk(mu_);
         return {published_, partial_, unknown_, write_failed_, quarantined_, counter_exhausted_, fatal_};
     }
 

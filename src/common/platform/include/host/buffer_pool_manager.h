@@ -1201,6 +1201,21 @@ public:
         return allocation_base_for_locked(dev_ptr);
     }
 
+    // Called after every collector thread has joined, before dropping mappings.
+    // Diagnose registrations not represented by a current/free/recycled queue.
+    std::vector<void *> unclaimed_allocation_bases() const {
+        std::shared_lock<std::shared_mutex> lock(mapping_mutex_);
+        std::unordered_set<void *> seen;
+        std::vector<void *> result;
+        for (const auto &entry : dev_to_host_) {
+            void *base = allocation_base_for_locked(entry.first);
+            if (base != nullptr && released_allocations_.count(base) == 0 && seen.insert(base).second)
+                result.push_back(base);
+        }
+        std::sort(result.begin(), result.end(), std::less<void *>{});
+        return result;
+    }
+
     /**
      * Claim an allocation for release. Multiple carved sub-buffers can point
      * into the same registered block; only the first claim returns true.

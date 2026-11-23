@@ -935,6 +935,219 @@ int DeviceRunner::queue_cross_run_wait(
     return record_cross_run_proof(prepared, waiter_stream);
 }
 
+int DeviceRunner::prepare_graph_execution(PreparedExecution &prepared) {
+    return prepare_reusable_execution(prepared, true);
+}
+
+int DeviceRunner::prepare_direct_execution(PreparedExecution &prepared) {
+    return prepare_reusable_execution(prepared, false);
+}
+
+int DeviceRunner::prepare_reusable_execution(PreparedExecution &prepared, bool capture) {
+    const bool host_graph = std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
+    if (!host_graph && std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") != 0)
+        return PTO_RUNTIME_ERR_INTERNAL;
+    // Composite Graph executions own additional mutable heap state. Flat host
+    // DAGs keep all mutable task metadata in their published image.
+    if (host_graph && runtime_graph_section_bytes(*prepared.runtime) != 0) return PTO_RUNTIME_ERR_INTERNAL;
+    if (prepared.config.diagnostics_any() || reusable_events_.count(&prepared) != 0) return PTO_RUNTIME_ERR_INTERNAL;
+    int rc = ensure_run_streams();
+    if (rc != 0) return rc;
+    // Legacy events cannot participate in global capture. Match Torch-NPU's
+    // reusable event API, while keeping ordinary execution compatible with
+    // older CANN versions which do not export this graph-only entry point.
+    using CreateCaptureEvent = aclError (*)(aclrtEvent *, uint32_t);
+    auto create_event = reinterpret_cast<CreateCaptureEvent>(dlsym(RTLD_DEFAULT, "aclrtCreateEventExWithFlag"));
+    if (capture && create_event == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    auto &events = reusable_events_[&prepared];
+    events.capture = capture;
+    std::vector<rtEvent_t *> event_slots{&events.start, &events.aicore_done, &events.aicpu_done};
+    if (!capture) event_slots.push_back(&events.start_cpu);
+    for (rtEvent_t *event : event_slots) {
+        // Direct execution uses the ordinary event API and needs no graph capture support.
+        rc = capture ? create_event(event, ACL_EVENT_SYNC) : aclrtCreateEventWithFlag(event, ACL_EVENT_SYNC);
+        if (rc != 0) {
+            (void)finish_graph_execution(prepared);
+            return rc;
+        }
+    }
+    // Publish the prepared descriptor once before capture. Upstream defers this
+    // from prepare to launch; graph replay instead restores a captured D2D image.
+    // A reusable graph uses descriptor-resident entry values. Choosing the
+    // ordinary out-of-capture launch-envelope route here would disagree with
+    // the replay snapshot and with capture's supported payload contract.
+    // HBG has no launch-entry route and publishes during prepare_execution.
+    // Publishing that consumed snapshot again is an invalid-state error.
+    rc = host_graph ? 0 : prepared.kernel_args.publish_runtime_args(false);
+    if (rc == 0)
+        rc = aclrtSynchronizeStreamWithTimeout(
+            static_cast<aclrtStream>(run_streams_.aicpu()), timeout_config_.stream_sync_timeout_ms
+        );
+    if (rc != 0) {
+        (void)finish_graph_execution(prepared);
+        return rc;
+    }
+    // Reset the complete device launch descriptor, including handshake and
+    // completion flags, with a captured D2D copy on every replay. The snapshot
+    // contains fixed tensor addresses, not their changing contents.
+    const size_t reset_bytes = runtime_device_initialized_prefix_size(*prepared.runtime);
+    events.reset_image = allocate_tensor(reset_bytes);
+    if (events.reset_image == nullptr) {
+        (void)finish_graph_execution(prepared);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    // Snapshot the published image, whose entry-source control words were
+    // patched by publish_runtime_args. The host Runtime is not that image.
+    rc = rtMemcpy(
+        events.reset_image, reset_bytes, prepared.kernel_args.args.runtime_args, reset_bytes, RT_MEMCPY_DEVICE_TO_DEVICE
+    );
+    if (rc != 0) {
+        (void)finish_graph_execution(prepared);
+        return rc;
+    }
+    // Each reusable launch must reset its reports, even when this allocation
+    // previously served a warmup. The argument-only publication prefix stops
+    // before workers and cannot reset aicore_done or the reported core mapping.
+    const size_t workers_bytes = sizeof(prepared.runtime->dev.workers);
+    rc = aclrtMemset(
+        static_cast<char *>(events.reset_image) + offsetof(DeviceRuntimeLaunchDesc, workers), workers_bytes, 0,
+        workers_bytes
+    );
+    if (rc != 0) {
+        (void)finish_graph_execution(prepared);
+        return rc;
+    }
+    if (host_graph) {
+        events.metadata_reset_target = runtime_replay_metadata_target(*prepared.runtime);
+        events.metadata_reset_bytes = runtime_replay_metadata_bytes(*prepared.runtime);
+        if (events.metadata_reset_target == nullptr || events.metadata_reset_bytes == 0) {
+            (void)finish_graph_execution(prepared);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        events.metadata_reset_image = allocate_tensor(events.metadata_reset_bytes);
+        if (events.metadata_reset_image == nullptr) {
+            (void)finish_graph_execution(prepared);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        rc = rtMemcpy(
+            events.metadata_reset_image, events.metadata_reset_bytes, events.metadata_reset_target,
+            events.metadata_reset_bytes, RT_MEMCPY_DEVICE_TO_DEVICE
+        );
+        if (rc != 0) {
+            (void)finish_graph_execution(prepared);
+            return rc;
+        }
+    }
+    // Captured CPU tasks require a persistent device argument package. On
+    // 910B the driver rejects normal 4KiB pages when it builds their SQEs.
+    // Keep an immutable huge-page package alive for every replay instead of
+    // asking RTS to allocate an implicit argument-copy buffer at first replay.
+    events.aicpu_payload_bytes = prepared.kernel_args.launch_payload_bytes();
+    rc = aclrtMalloc(&events.aicpu_payload, events.aicpu_payload_bytes, ACL_MEM_MALLOC_HUGE_ONLY);
+    if (rc == 0)
+        rc = aclrtMemcpy(
+            events.aicpu_payload, events.aicpu_payload_bytes, prepared.kernel_args.launch_payload(),
+            events.aicpu_payload_bytes, ACL_MEMCPY_HOST_TO_DEVICE
+        );
+    if (rc != 0) {
+        (void)finish_graph_execution(prepared);
+        return rc;
+    }
+    activate_launch_shape(*prepared.runtime);
+    return 0;
+}
+
+int DeviceRunner::enqueue_graph_execution(PreparedExecution &prepared, void *stream) {
+    return enqueue_reusable_execution(prepared, stream);
+}
+
+int DeviceRunner::enqueue_reusable_execution(PreparedExecution &prepared, void *stream) {
+    auto it = reusable_events_.find(&prepared);
+    if (it == reusable_events_.end() || stream == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    auto &events = it->second;
+    auto consumer = static_cast<rtStream_t>(stream);
+    // Eager warmup and the subsequent graph capture may use different streams.
+    // The caller drains warmup before capture and owns replay serialization.
+    events.consumer = consumer;
+    auto aicore = static_cast<rtStream_t>(run_streams_.aicore());
+    auto aicpu = static_cast<rtStream_t>(run_streams_.aicpu());
+    const size_t reset_bytes = runtime_device_initialized_prefix_size(*prepared.runtime);
+    int rc = rtMemcpyAsync(
+        prepared.kernel_args.args.runtime_args, reset_bytes, events.reset_image, reset_bytes,
+        RT_MEMCPY_DEVICE_TO_DEVICE, consumer
+    );
+    if (rc != 0) {
+        LOG_ERROR("graph reset D2D failed: %d", rc);
+        return rc;
+    }
+    if (events.metadata_reset_image != nullptr) {
+        rc = rtMemcpyAsync(
+            events.metadata_reset_target, events.metadata_reset_bytes, events.metadata_reset_image,
+            events.metadata_reset_bytes, RT_MEMCPY_DEVICE_TO_DEVICE, consumer
+        );
+        if (rc != 0) return rc;
+    }
+    // The persistent AICore and AICPU kernels need concurrent streams. Fork
+    // from, then join back into, the graph owner's stream using capture events.
+    if ((rc = aclrtRecordEvent(events.start, consumer)) != 0) {
+        LOG_ERROR("graph start record failed: %d", rc);
+        return rc;
+    }
+    if (!events.capture && (rc = aclrtRecordEvent(events.start_cpu, consumer)) != 0) return rc;
+    if ((rc = aclrtStreamWaitEvent(aicore, events.start)) != 0) return rc;
+    // Ordinary events are reset by their single consumer after its wait. Two
+    // start events avoid a multi-consumer reset race. Next-round records are
+    // ordered after both previous completions by the caller stream.
+    if (!events.capture && (rc = aclrtResetEvent(events.start, aicore)) != 0) return rc;
+    if ((rc = aclrtStreamWaitEvent(aicpu, events.capture ? events.start : events.start_cpu)) != 0) return rc;
+    if (!events.capture && (rc = aclrtResetEvent(events.start_cpu, aicpu)) != 0) return rc;
+    if ((rc = launch_aicore_kernel(aicore, prepared.kernel_args.args)) != 0) return rc;
+    int launch_n = prepared.runtime->get_aicpu_launch_count();
+    if ((rc = load_aicpu_op_.LaunchBuiltInOp(
+             aicpu, events.aicpu_payload, events.aicpu_payload_bytes, launch_n, host::KernelNames::RunName, true
+         )) != 0)
+        return rc;
+    if ((rc = aclrtRecordEvent(events.aicore_done, aicore)) != 0) return rc;
+    if ((rc = aclrtRecordEvent(events.aicpu_done, aicpu)) != 0) return rc;
+    if ((rc = aclrtStreamWaitEvent(consumer, events.aicore_done)) != 0) return rc;
+    if ((rc = aclrtStreamWaitEvent(consumer, events.aicpu_done)) != 0) return rc;
+    if (!events.capture) {
+        if ((rc = aclrtResetEvent(events.aicore_done, consumer)) != 0) return rc;
+        if ((rc = aclrtResetEvent(events.aicpu_done, consumer)) != 0) return rc;
+    }
+    return 0;
+}
+
+int DeviceRunner::finish_graph_execution(PreparedExecution &prepared) { return finish_reusable_execution(prepared); }
+
+int DeviceRunner::finish_reusable_execution(PreparedExecution &prepared) {
+    auto it = reusable_events_.find(&prepared);
+    if (it == reusable_events_.end()) return 0;
+    auto &events = it->second;
+    if (events.consumer != nullptr) {
+        int rc = aclrtSynchronizeStreamWithTimeout(events.consumer, timeout_config_.stream_sync_timeout_ms);
+        if (rc != 0) return rc;
+        // A failed partial submission may not have joined both child streams
+        // back to the consumer. Drain them before releasing captured storage.
+        rc = aclrtSynchronizeStreamWithTimeout(
+            static_cast<aclrtStream>(run_streams_.aicpu()), timeout_config_.stream_sync_timeout_ms
+        );
+        if (rc != 0) return rc;
+        rc = aclrtSynchronizeStreamWithTimeout(
+            static_cast<aclrtStream>(run_streams_.aicore()), timeout_config_.stream_sync_timeout_ms
+        );
+        if (rc != 0) return rc;
+    }
+    for (rtEvent_t event : {events.start, events.start_cpu, events.aicore_done, events.aicpu_done}) {
+        if (event != nullptr) (void)aclrtDestroyEvent(event);
+    }
+    if (events.reset_image != nullptr) free_tensor(events.reset_image);
+    if (events.metadata_reset_image != nullptr) free_tensor(events.metadata_reset_image);
+    if (events.aicpu_payload != nullptr) (void)aclrtFree(events.aicpu_payload);
+    reusable_events_.erase(it);
+    return 0;
+}
+
 int DeviceRunner::reap_run(const PreparedExecution &prepared, int *diagnostics_rc) {
     if (!prepared.streams.ready()) {
         LOG_ERROR("reap_run: this run has no stream binding");
@@ -1676,7 +1889,10 @@ int DeviceRunner::init_chip_swimlane(
             LOG_ERROR("halHostRegister symbol not found: %s", dlerror());
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        return fn(dev_ptr, size, DEV_SVM_MAP_HOST, device_id, host_ptr);
+        const int rc = fn(dev_ptr, size, DEV_SVM_MAP_HOST, device_id, host_ptr);
+        if (rc != 0)
+            LOG_ERROR("halHostRegister failed: rc=%d device=%d ptr=%p bytes=%zu", rc, device_id, dev_ptr, size);
+        return rc;
     };
 
     auto free_cb = [this](void *dev_ptr) -> int {

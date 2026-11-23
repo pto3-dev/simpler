@@ -1207,7 +1207,7 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
  * dispatch path is handed, so its registration blocks carry the object table
  * alone and no resolved-entry view is built for them.
  */
-extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
+extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 
 /**
  * Per-run binding: build device-side argument storage (tensor copy-out, GM
@@ -1562,6 +1562,7 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         }
     }
     const BindPhaseMark h2d_phase = bind_phase_begin();
+    runtime->retain_replay_metadata_span(publication.device_target, publication.bytes);
     if (api->copy_to_device(publication.device_target, publication.source, publication.bytes) != 0) {
         LOG_ERROR("host-orch: H2D of the runtime image failed");
         return PTO_RUNTIME_ERR_INTERNAL;

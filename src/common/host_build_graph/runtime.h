@@ -294,6 +294,7 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     // run publishes the reference and never the contents. Both are zero until a
     // bind names a callable; a func_id at or past the length is unmapped.
     uint64_t callable_table_addr_;
+    uint64_t callable_entry_table_addr_;
     uint32_t callable_table_len_;
 
     // Total tasks the host orchestrator submitted, handed to the scheduler by
@@ -485,6 +486,8 @@ private:
             std::vector<MetadataRegion> prerequisites;
         };
         RunImagePublication pending_publication_;
+        void *replay_metadata_target_{nullptr};
+        size_t replay_metadata_bytes_{0};
     };
     HostOnlyState host_;
 
@@ -552,6 +555,13 @@ public:
     }
     auto take_pending_publication() { return std::exchange(host_.pending_publication_, {}); }
     void clear_pending_publication() { host_.pending_publication_ = {}; }
+
+    void retain_replay_metadata_span(void *target, size_t bytes) {
+        host_.replay_metadata_target_ = target;
+        host_.replay_metadata_bytes_ = bytes;
+    }
+    void *replay_metadata_target() const { return host_.replay_metadata_target_; }
+    size_t replay_metadata_bytes() const { return host_.replay_metadata_bytes_; }
 
     /**
      * Constructor - zero-initialize all arrays
@@ -775,3 +785,6 @@ LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 // bind staged against the one the run publishes, so the two cannot disagree; a
 // runtime with no Graph concept answers 0.
 uint32_t runtime_graph_section_bytes(const Runtime &rt);
+
+void *runtime_replay_metadata_target(const Runtime &rt);
+size_t runtime_replay_metadata_bytes(const Runtime &rt);

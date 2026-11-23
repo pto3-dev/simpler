@@ -508,7 +508,7 @@ class RuntimeCompiler:
             "--build",
             ".",
             "--parallel",
-            str(min(multiprocessing.cpu_count(), 32)),
+            str(min(multiprocessing.cpu_count(), 2)),
         ]
         if logger.isEnabledFor(logging.DEBUG):
             build_cmd.append("--verbose")

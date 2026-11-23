@@ -931,6 +931,18 @@ int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx);
  */
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
+/** Pin a prepared run for graph replay. Call before stream capture. */
+int simpler_prepare_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime);
+
+/** Pin a reusable non-captured run; external bindings remain live until finalize. */
+uint32_t simpler_persistent_abi_version();
+int simpler_prepare_direct_run(DeviceContextHandle ctx, RuntimeHandle runtime);
+/** Enqueue on one caller stream, without per-round prepare/wait/finalize. Rejects capture. */
+int simpler_enqueue_direct_run(DeviceContextHandle ctx, RuntimeHandle runtime, void *stream);
+
+/** Enqueue a pinned run on a caller-owned stream; no allocation or host wait. */
+int simpler_enqueue_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime, void *stream);
+
 /**
  * Check the execution environment and reject capture before per-call preparation.
  * No run is admitted or published. A successful check does not reserve the stream;

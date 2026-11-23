@@ -457,7 +457,7 @@ class RuntimeBuilder:
 
         logger.info("Compiling AICore, AICPU, Host in parallel...")
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=1) as executor:
             fut_host = executor.submit(_compile_target, "host")
             fut_aicpu = executor.submit(_compile_target, "aicpu")
             fut_aicore = executor.submit(_compile_target, "aicore")

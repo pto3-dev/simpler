@@ -139,6 +139,8 @@ int PmuCollector::init(
         shm_host_ = shm_dev_;
     }
     std::memset(shm_host_, 0, shm_size_);
+    // The release helper requires a tracked allocation, including the header.
+    manager_.register_mapping(shm_dev_, shm_host_);
 
     PmuDataHeader *hdr = get_pmu_header(shm_host_);
     hdr->event_type = static_cast<uint32_t>(event_type_);
@@ -688,7 +690,8 @@ void PmuCollector::finalize(PmuUnregisterCallback unregister_cb, const PmuFreeCa
             state->free_queue.head = tail;
         }
     }
-    manager_.clear_mappings();
+    // Keep the ownership map until the shared header has also been claimed.
+    // Clearing it first makes release_one_buffer silently skip unregister/free.
 
     // Free shared header region via the shared RAII helper.
     if (shm_dev_ != nullptr) {
@@ -696,6 +699,7 @@ void PmuCollector::finalize(PmuUnregisterCallback unregister_cb, const PmuFreeCa
         shm_dev_ = nullptr;
         shm_host_ = nullptr;
     }
+    manager_.clear_mappings();
 
     initialized_ = false;
     (void)close_csv_shards();
