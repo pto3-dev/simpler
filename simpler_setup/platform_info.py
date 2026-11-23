@@ -19,6 +19,7 @@ from pathlib import Path
 from .environment import PROJECT_ROOT
 
 PLATFORM_MAP: dict[str, tuple[str, str]] = {
+    "a1": ("a1", "onboard"),
     "a2a3": ("a2a3", "onboard"),
     "a2a3sim": ("a2a3", "sim"),
     "a5": ("a5", "onboard"),
@@ -27,7 +28,7 @@ PLATFORM_MAP: dict[str, tuple[str, str]] = {
 
 _REVERSE_MAP: dict[tuple[str, str], str] = {v: k for k, v in PLATFORM_MAP.items()}
 
-ARCHS = ("a2a3", "a5")
+ARCHS = ("a1", "a2a3", "a5")
 TARGETS = ("host", "aicpu", "aicore")
 
 

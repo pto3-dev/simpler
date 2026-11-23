@@ -278,6 +278,21 @@ public:
     ChipWorkerNativeRun
     prepare_graph_run(int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config);
     void enqueue_graph_run(const ChipWorkerNativeRun &run, uint64_t stream);
+    std::pair<uint64_t, uint32_t> static_graph_binding(const ChipWorkerNativeRun &run);
+    std::pair<uint64_t, uint64_t> prepare_chip_swimlane(const ChipWorkerNativeRun &run, const CallConfig &config);
+    std::pair<std::vector<SimplerRecordedGraphTask>, std::vector<uint32_t>>
+    recorded_graph_plan(const ChipWorkerNativeRun &run);
+    std::pair<uint64_t, uint64_t> prepare_dependency_graph(const ChipWorkerNativeRun &run,
+        const std::string &root_image, const std::vector<int32_t> &functions,
+        const std::string &dispatcher, const std::string &inner);
+    std::pair<uint64_t, uint64_t> prepare_dependency_graph_group(const ChipWorkerNativeRun &root,
+        const std::vector<ChipWorkerNativeRun> &children, const std::vector<std::vector<int32_t>> &functions,
+        const std::vector<std::vector<uint32_t>> &root_cases, uint32_t function_count,
+        const std::string &dispatcher, const std::string &inner,
+        const std::vector<uint32_t> &logical_task_kinds = {});
+    void pin_static_graph_children(const ChipWorkerNativeRun &root,
+                                   const std::vector<ChipWorkerNativeRun> &children);
+
     /**
      * Stop the run lane admitting anything further, finishing every run that
      * has not launched without launching it. @see ChipRunLane::stop_admission.
@@ -751,6 +766,12 @@ private:
     // runtime-reported alignment and keeps a stable C ABI address through
     // prepare/finalize even if the owning vector itself is moved.
     std::vector<RuntimeStorage> runtime_bufs_;
+    struct GraphRunStorage {
+        GraphRunStorage(size_t size, size_t alignment) : storage(size, alignment) {}
+        RuntimeStorage storage;
+        bool destruction_unknown{false};
+    };
+    std::unordered_map<uint64_t, GraphRunStorage> graph_run_bufs_;
     /**
      * Every live native run, keyed by the epoch that names it.
      *
@@ -830,6 +851,7 @@ private:
     void release_native_run_op(uint64_t run_epoch) noexcept;
     /** Classify the storage tag the runtime leaves behind, without dereferencing the object. */
     RunStorageTag read_run_storage_tag(const void *storage) const noexcept;
+    void *graph_run_storage_locked(const ChipWorkerNativeRun &run);
     /** Which run phases one operation may be taken for. */
     static bool native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase);
     /** Decide one run's lease eligibility; `native_run_mu_` is held by the caller. */

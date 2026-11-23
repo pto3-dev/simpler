@@ -147,9 +147,11 @@ class RuntimeBinaries:
     """Paths to the compiled runtime binaries.
 
     ``dispatcher_path`` points at ``libsimpler_aicpu_dispatcher.so`` and is
-    required for onboard platforms (host bootstrap reads its bytes and ships
-    them to the device alongside the inner SO). Sim platforms have no
-    dispatcher; the field is ``None`` there. ``_lookup_binaries`` resolves
+    required for A2/A3 and A5 onboard platforms (host bootstrap reads its bytes
+    and ships them to the device alongside the inner SO). A1 static roots and
+    sim platforms have no dispatcher; the field is ``None`` there.
+    A1 static roots also have no AICPU or persistent AICore binary.
+    ``_lookup_binaries`` resolves
     and validates the path against the build output directory.
 
     ``sdma_warmup_path`` points at ``sdma_warmup_kernel.o``, the vector-only ELF
@@ -160,8 +162,8 @@ class RuntimeBinaries:
     """
 
     host_path: Path
-    aicpu_path: Path
-    aicore_path: Path
+    aicpu_path: Optional[Path]
+    aicore_path: Optional[Path]
     sim_context_path: Optional[Path] = None
     dispatcher_path: Optional[Path] = None
     sdma_warmup_path: Optional[Path] = None
@@ -209,7 +211,8 @@ class RuntimeBuilder:
                     self._runtimes[entry.name] = config_path
 
         # Create platform-configured compiler
-        self._runtime_compiler = RuntimeCompiler.get_instance(platform=platform)
+        self._runtime_compiler = (None if platform == "a1" else
+                                  RuntimeCompiler.get_instance(platform=platform))
 
     def list_runtimes(self) -> list:
         """Return names of discovered runtime implementations."""
@@ -376,6 +379,19 @@ class RuntimeBuilder:
 
         arch, variant = self._arch, self._variant
         output_dir = self._LIB_DIR / arch / variant / name
+        if self.platform == "a1":
+            from .a1_static_graph import get_static_graph_binaries
+
+            if name == "host_build_graph":
+                from .a1_host_build_graph import get_host_build_graph_binaries
+
+                return get_host_build_graph_binaries(self.runtime_root, output_dir, build=build,
+                                                     profiling_config=profiling_config)
+            if name != "static_graph":
+                raise ValueError(f"A1 supports only static_graph, got {name!r}")
+            return get_static_graph_binaries(self.runtime_root, output_dir, build=build,
+                                             profiling_config=profiling_config)
+
         # Per-arch shared destination for libsimpler_aicpu_dispatcher.so. The
         # dispatcher has no runtime-specific code, so all runtimes on a given
         # arch reuse the same SO instead of carrying a copy each (~50 KB × N).

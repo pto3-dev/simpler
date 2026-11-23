@@ -125,6 +125,7 @@ enum {
 
 enum {
     PTO_PIPELINE_CONTRACT_ABI_VERSION = 1,
+    PTO_PIPELINE_STATIC_ROOT_ABI_VERSION = 2,
     PTO_PIPELINE_MAX_RESOURCES = 8,
 };
 
@@ -947,9 +948,113 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /** Pin a prepared run for graph replay. Call before stream capture. */
 int simpler_prepare_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime);
+int simpler_prepare_graph_segment(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args,
+    const CallConfig *config, const NativeRunDescriptor *descriptor
+);
 
 /** Enqueue a pinned run on a caller-owned stream; no allocation or host wait. */
 int simpler_enqueue_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime, void *stream);
+
+/** Optional A1 static-root composition. Other runtimes need not export these.
+ * Bindings are borrowed until the child run is finalized. Pin every child on
+ * the root before enqueue; child finalization is refused while pinned. Root
+ * preparation must follow child preparation, preventing ownership cycles.
+ */
+int simpler_static_graph_binding(DeviceContextHandle ctx, RuntimeHandle runtime, uint64_t *slots, uint32_t *cores);
+int simpler_static_graph_pin_children(DeviceContextHandle ctx, RuntimeHandle runtime,
+                                     const RuntimeHandle *children, uint32_t count);
+
+/** Snapshot of one recorded artifact task. All indices are local to this plan.
+ * `argument_slots` is borrowed device metadata, valid only while the prepared
+ * artifact run remains alive. A device root using it must pin that child run.
+ */
+typedef struct SimplerRecordedGraphTask {
+    uint64_t argument_slots;
+    int32_t function_id;
+    uint32_t block_count;
+    uint32_t fanout_begin;
+    uint32_t fanout_count;
+    uint32_t wait_count;
+    uint32_t early_resolve;
+} SimplerRecordedGraphTask;
+
+enum { SIMPLER_RECORDED_GRAPH_PLAN_VERSION = 1 };
+
+typedef struct SimplerRecordedGraphPlan {
+    uint32_t version;
+    uint32_t task_count;
+    uint32_t edge_count;
+    uint32_t reserved;
+    uint32_t task_capacity;
+    uint32_t edge_capacity;
+    SimplerRecordedGraphTask *tasks;
+    uint32_t *edges;
+} SimplerRecordedGraphPlan;
+
+/** Optional recorded-artifact snapshot. Query counts with null arrays and zero
+ * capacities, then provide caller-owned arrays. Preparation fixes the plan;
+ * this call allocates no device memory and never enqueues or waits for work.
+ */
+int simpler_recorded_graph_plan(DeviceContextHandle ctx, RuntimeHandle runtime,
+                                SimplerRecordedGraphPlan *plan);
+
+
+/** Prepare device-side consumption of an immutable recorded artifact plan.
+ * `functions[i]` is the artifact kernel ID implemented by root switch case i.
+ * The run owns its root, mailbox, argument bindings, loader and fork/join stream.
+ * Call before first enqueue and outside capture. No leaf is launched by the host
+ * after preparation. The returned mailbox address is borrowed read-only telemetry,
+ * valid until run finalization; callers must never mutate it or retain it longer.
+ * Optional operation: other runtimes need not export this symbol.
+ */
+int simpler_prepare_dependency_graph(DeviceContextHandle ctx, RuntimeHandle runtime,
+    const void *root_image, uint64_t root_bytes, const int32_t *functions, uint32_t function_count,
+    const void *dispatcher, uint64_t dispatcher_bytes, const void *inner, uint64_t inner_bytes,
+    uint64_t *wire_address, uint64_t *wire_bytes);
+
+/** One prepared artifact and its scoped function-to-root-case map.
+ * Arrays are borrowed only during preparation. The group pins every child run
+ * until its newer parent is finalized. The linked root uses the same core grid.
+ */
+typedef struct SimplerDependencyGraphFragment {
+    RuntimeHandle runtime;
+    const int32_t *functions;
+    const uint32_t *root_cases;
+    uint32_t function_count;
+    uint32_t reserved;
+} SimplerDependencyGraphFragment;
+
+/** Prepare a single device dependency root from serial artifact fragments.
+ * Parent must be a newer, unlaunched raw root registered before child preparation.
+ * The operation retains children only after every validation and allocation
+ * succeeds. Each fragment keeps its argument signature and internal DAG; all
+ * sinks gate the following fragment's sources. No device work is enqueued.
+ * Mailbox telemetry has the same borrowed lifetime as prepare_dependency_graph.
+ * Other runtimes may omit this optional symbol.
+ */
+int simpler_prepare_dependency_graph_group(DeviceContextHandle ctx, RuntimeHandle parent,
+    const SimplerDependencyGraphFragment *fragments, uint32_t fragment_count, uint32_t function_count,
+    const void *dispatcher, uint64_t dispatcher_bytes, const void *inner, uint64_t inner_bytes,
+    uint64_t *wire_address, uint64_t *wire_bytes);
+
+/**
+ * Allocate A1 level-4 per-core diagnostics before a prepared root's first enqueue.
+ * Returns a root-owned borrowed buffer. Drain replay before copying its bytes.
+ * A1 kernel boundaries sample an AICPU-published clock; exported metadata must
+ * retain the clock source and measured refresh gap. Optional backend symbol.
+ */
+int simpler_prepare_chip_swimlane(DeviceContextHandle ctx, RuntimeHandle storage,
+    const CallConfig *config, uint64_t *address, uint64_t *bytes);
+
+/** A1 per-core variant. Kind 0 is AIC, kind 1 is AIV; one kind per linked function.
+ * Full completion drains apply to every logical task. Child ownership and
+ * capture lifetime match the grouped dependency API above. Optional symbol.
+ */
+int simpler_prepare_per_core_dependency_graph_group(DeviceContextHandle ctx, RuntimeHandle parent,
+    const SimplerDependencyGraphFragment *fragments, uint32_t fragment_count, uint32_t function_count, const uint32_t *logical_task_kinds,
+    const void *dispatcher, uint64_t dispatcher_bytes, const void *inner, uint64_t inner_bytes,
+    uint64_t *wire_address, uint64_t *wire_bytes);
 
 /**
  * Check the execution environment and reject capture before per-call preparation.

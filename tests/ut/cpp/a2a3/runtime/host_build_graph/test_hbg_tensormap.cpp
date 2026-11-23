@@ -326,3 +326,38 @@ TEST(HbgTensorMapReuse, FailedFirstAllocationLeavesAnEmptyOwnerAndCanBeRetried) 
         EXPECT_EQ(map.current_used(), 0);
     }
 }
+
+
+TEST(HbgTensorMapReserve, PreservesLiveRegionsAndTaskChains) {
+    ChipTensorMap map;
+    ASSERT_TRUE(map.init(8, 4, 4));
+    auto tensor = make_test_tensor(0x1000, 64);
+    map.insert(tensor, TaskId::make_global(3));
+    ASSERT_TRUE(map.reserve(64, 80));
+    TestLookupResult result;
+    run_lookup(map, tensor, result);
+    ASSERT_EQ(result.count, 1);
+    EXPECT_EQ(result.entries[0].entry->producer_task_id, TaskId::make_global(3));
+    map.remove_entry(*result.entries[0].entry);
+    EXPECT_EQ(map.current_used(), 0);
+    map.insert(tensor, TaskId::make_global(79));
+    EXPECT_EQ(map.task_entry_heads[79]->producer_task_id, TaskId::make_global(79));
+}
+
+TEST(HbgTensorMapReserve, AllocationFailureKeepsOldEntries) {
+    ChipTensorMap map;
+    ASSERT_TRUE(map.init(8, 4, 4));
+    auto tensor = make_test_tensor(0x1000, 64);
+    map.insert(tensor, TaskId::make_global(3));
+    auto *old_pool = map.entry_pool.get();
+    fail_array_after = 0;
+    const bool okay = map.reserve(64, 80);
+    fail_array_after = -1;
+    EXPECT_FALSE(okay);
+    EXPECT_EQ(map.entry_pool.get(), old_pool);
+    TestLookupResult result;
+    run_lookup(map, tensor, result);
+    ASSERT_EQ(result.count, 1);
+    EXPECT_EQ(result.entries[0].entry->producer_task_id, TaskId::make_global(3));
+    EXPECT_TRUE(map.reserve(64, 80));
+}

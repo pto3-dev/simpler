@@ -24,8 +24,10 @@ toolchain.
 import struct
 
 import pytest
-
-from simpler_setup.elf_parser import extract_text_section
+from simpler_setup.elf_parser import (
+    allocated_section_fingerprints,
+    extract_text_section,
+)
 
 _EHDR_SIZE = 64
 _SHDR_SIZE = 64
@@ -108,7 +110,9 @@ class TestSingleTextNoRelocations:
     kernel that currently works."""
 
     def test_returns_text_bytes_verbatim(self):
-        text_bytes = b"\xd6\x5f\x03\xc0" * 4  # RET x 4; arbitrary payload, never executed
+        text_bytes = (
+            b"\xd6\x5f\x03\xc0" * 4
+        )  # RET x 4; arbitrary payload, never executed
         elf = _build_single_text_elf(text_bytes)
         assert extract_text_section(elf) == text_bytes
 
@@ -120,18 +124,24 @@ class TestRejectsOutOfLineCodeSection:
     ``.text`` whose BLs target the unresolved symbol."""
 
     def test_raises_with_section_name_and_issue_link(self):
-        elf = _build_elf_with_extra_text_section(extra_name=".text._Z3foo", extra_size=4)
+        elf = _build_elf_with_extra_text_section(
+            extra_name=".text._Z3foo", extra_size=4
+        )
         with pytest.raises(ValueError, match=r"issue #900"):
             extract_text_section(elf)
 
     def test_error_names_the_offending_section(self):
-        elf = _build_elf_with_extra_text_section(extra_name=".text._Z3foo", extra_size=4)
+        elf = _build_elf_with_extra_text_section(
+            extra_name=".text._Z3foo", extra_size=4
+        )
         with pytest.raises(ValueError) as excinfo:
             extract_text_section(elf)
         assert ".text._Z3foo" in str(excinfo.value)
 
     def test_error_mentions_always_inline_workaround(self):
-        elf = _build_elf_with_extra_text_section(extra_name=".text._Z3foo", extra_size=4)
+        elf = _build_elf_with_extra_text_section(
+            extra_name=".text._Z3foo", extra_size=4
+        )
         with pytest.raises(ValueError, match=r"always_inline"):
             extract_text_section(elf)
 
@@ -162,17 +172,27 @@ class TestEntryPointMustBeFirst:
 
     def test_entry_at_start_of_text_loads(self):
         text_bytes = b"\xd6\x5f\x03\xc0" * 4
-        elf = _build_elf_with_symtab(text_bytes, text_addr=0x1000, entry_value=0x1000, entry_shndx=1)
+        elf = _build_elf_with_symtab(
+            text_bytes, text_addr=0x1000, entry_value=0x1000, entry_shndx=1
+        )
         assert extract_text_section(elf) == text_bytes
 
     def test_entry_offset_into_text_raises(self):
-        elf = _build_elf_with_symtab(b"\x00" * 16, text_addr=0x1000, entry_value=0x1008, entry_shndx=1)
-        with pytest.raises(ValueError, match=r"kernel_entry is not at the start of \.text"):
+        elf = _build_elf_with_symtab(
+            b"\x00" * 16, text_addr=0x1000, entry_value=0x1008, entry_shndx=1
+        )
+        with pytest.raises(
+            ValueError, match=r"kernel_entry is not at the start of \.text"
+        ):
             extract_text_section(elf)
 
     def test_entry_in_another_section_raises(self):
-        elf = _build_elf_with_symtab(b"\x00" * 16, text_addr=0x1000, entry_value=0x1000, entry_shndx=2)
-        with pytest.raises(ValueError, match=r"kernel_entry is not at the start of \.text"):
+        elf = _build_elf_with_symtab(
+            b"\x00" * 16, text_addr=0x1000, entry_value=0x1000, entry_shndx=2
+        )
+        with pytest.raises(
+            ValueError, match=r"kernel_entry is not at the start of \.text"
+        ):
             extract_text_section(elf)
 
     def test_object_without_symtab_is_left_alone(self):
@@ -261,7 +281,9 @@ def _build_single_text_elf(text_bytes: bytes) -> bytes:
 def _build_elf_with_extra_text_section(*, extra_name: str, extra_size: int) -> bytes:
     text_bytes = b"\x00" * 4
     extra_bytes = b"\x00" * extra_size
-    shstr_bytes, [text_name, extra_text_name, shstr_name] = _strtab([".text", extra_name, ".shstrtab"])
+    shstr_bytes, [text_name, extra_text_name, shstr_name] = _strtab(
+        [".text", extra_name, ".shstrtab"]
+    )
 
     shdr_count = 4
     e_shoff = _EHDR_SIZE
@@ -308,12 +330,17 @@ def _build_elf_with_extra_text_section(*, extra_name: str, extra_size: int) -> b
     return ehdr + shdrs + text_bytes + extra_bytes + shstr_bytes
 
 
-def _build_elf_with_symtab(text_bytes: bytes, *, text_addr: int, entry_value: int, entry_shndx: int) -> bytes:
+def _build_elf_with_symtab(
+    text_bytes: bytes, *, text_addr: int, entry_value: int, entry_shndx: int
+) -> bytes:
     """A linked-image shape: ``.text`` at a load address plus a symbol table
     naming ``kernel_entry``."""
     sym_bytes, [entry_name] = _strtab(["kernel_entry"])
     symtab_bytes = _pack_sym(st_name=0, st_shndx=0, st_value=0) + _pack_sym(
-        st_name=entry_name, st_shndx=entry_shndx, st_value=entry_value, st_size=len(text_bytes)
+        st_name=entry_name,
+        st_shndx=entry_shndx,
+        st_value=entry_value,
+        st_size=len(text_bytes),
     )
     shstr_bytes, [text_name, symtab_name, strtab_name, shstr_name] = _strtab(
         [".text", ".symtab", ".strtab", ".shstrtab"]
@@ -375,7 +402,9 @@ def _build_elf_with_symtab(text_bytes: bytes, *, text_addr: int, entry_value: in
 def _build_elf_with_rela_text(*, reloc_count: int) -> bytes:
     text_bytes = b"\x00" * 4
     rela_bytes = b"\x00" * (24 * reloc_count)  # opaque; loader only counts entries
-    shstr_bytes, [text_name, rela_name, shstr_name] = _strtab([".text", ".rela.text", ".shstrtab"])
+    shstr_bytes, [text_name, rela_name, shstr_name] = _strtab(
+        [".text", ".rela.text", ".shstrtab"]
+    )
 
     shdr_count = 4
     e_shoff = _EHDR_SIZE
@@ -419,3 +448,76 @@ def _build_elf_with_rela_text(*, reloc_count: int) -> bytes:
         ]
     )
     return ehdr + shdrs + text_bytes + rela_bytes + shstr_bytes
+
+
+def _build_allocated_fixture(constant=1.0, debug=b"source-A", bss_size=64):
+    names, offsets = _strtab([".text", ".rodata", ".bss", ".debug_info", ".shstrtab"])
+    code = b"\xd6\x5f\x03\xc0"
+    payload = code + struct.pack("<f", constant) + debug + names
+    start = _EHDR_SIZE + 6 * _SHDR_SIZE
+    headers = [bytes(_SHDR_SIZE)]
+    cursor = start
+    for name, kind, flags, data, size, alignment in [
+        (offsets[0], 1, 6, code, len(code), 4),
+        (offsets[1], 1, 2, struct.pack("<f", constant), 4, 4),
+        (offsets[2], 8, 3, b"", bss_size, 32),
+        (offsets[3], 1, 0, debug, len(debug), 1),
+        (offsets[4], 3, 0, names, len(names), 1),
+    ]:
+        headers.append(
+            _pack_shdr(
+                sh_name=name,
+                sh_type=kind,
+                sh_flags=flags,
+                sh_offset=cursor,
+                sh_size=size,
+                sh_addralign=alignment,
+            )
+        )
+        cursor += len(data)
+    return (
+        _pack_ehdr(e_shoff=_EHDR_SIZE, e_shnum=6, e_shstrndx=5)
+        + b"".join(headers)
+        + payload
+    )
+
+
+def test_allocated_fingerprint_catches_constant_changes():
+    before = allocated_section_fingerprints(_build_allocated_fixture(1.0))
+    after = allocated_section_fingerprints(_build_allocated_fixture(2.0))
+    assert set(before) == {".text", ".rodata", ".bss"}
+    assert before[".text"] == after[".text"] and before[".bss"] == after[".bss"]
+    assert before[".rodata"] != after[".rodata"]
+
+
+def test_allocated_fingerprint_ignores_debug_and_payload_offsets():
+    assert allocated_section_fingerprints(_build_allocated_fixture(debug=b"short")) == (
+        allocated_section_fingerprints(
+            _build_allocated_fixture(debug=b"different source paths and debug bytes")
+        )
+    )
+
+
+def test_allocated_fingerprint_catches_zero_initialized_storage_changes():
+    before = allocated_section_fingerprints(_build_allocated_fixture(bss_size=64))
+    after = allocated_section_fingerprints(_build_allocated_fixture(bss_size=128))
+    assert before[".bss"] != after[".bss"]
+
+
+@pytest.mark.parametrize("fault", ["header", "section_table", "name_table", "payload"])
+def test_allocated_fingerprint_refuses_truncated_or_invalid_elf(fault):
+    data = bytearray(_build_allocated_fixture())
+    if fault == "header":
+        data = data[:32]
+    elif fault == "section_table":
+        struct.pack_into("<Q", data, 40, len(data))
+    elif fault == "name_table":
+        struct.pack_into("<Q", data, _EHDR_SIZE + 5 * _SHDR_SIZE + 24, len(data))
+    else:
+        struct.pack_into("<Q", data, _EHDR_SIZE + _SHDR_SIZE + 24, len(data))
+    with pytest.raises(ValueError):
+        allocated_section_fingerprints(bytes(data))
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

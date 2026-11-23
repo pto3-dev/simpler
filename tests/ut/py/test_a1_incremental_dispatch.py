@@ -1,0 +1,39 @@
+# Copyright (c) PyPTO Contributors.
+# SPDX-License-Identifier: LicenseRef-CANN-Open-Software-License-Agreement-2.0
+"""Incremental admission preserves gates, leases, failure cleanup, and replay."""
+
+import ctypes
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def incremental_checks(tmp_path_factory):
+    root = Path(__file__).resolve().parents[3]
+    output = tmp_path_factory.mktemp("a1-incremental-dispatch") / "checks.so"
+    subprocess.run(
+        ["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+         "-I", str(root / "src/a1/runtime/per_core/runtime"),
+         "-I", str(root / "src/a1/runtime/host_build_graph/runtime"),
+         *[item for directory in ("src/common", "src/common/task_interface", "src/common/platform/include", "src/common/platform/include/common", "src/common/log/include") for item in ("-I", str(root / directory))],
+         *[str(root / source) for source in ("src/common/host_build_graph/host/tensormap.cpp", "src/common/task_interface/assert_compat.cpp", "src/common/log/unified_log_host.cpp", "src/common/log/host_log.cpp")],
+         str(Path(__file__).with_name("kernels") / "a1_incremental_dispatch.cpp"),
+         "-o", str(output)],
+        check=True, capture_output=True, text=True,
+    )
+    function = ctypes.CDLL(str(output)).CheckIncrementalDispatch
+    function.argtypes = [ctypes.c_uint]
+    function.restype = ctypes.c_int
+    return function
+
+
+@pytest.mark.parametrize(
+    "case", range(7),
+    ids=["dispatch-before-last-submit", "producer-failure", "invalid-admission",
+         "replay-ownership", "existing-eager-path", "ready-and-early-admission", "derived-parents"],
+)
+def test_incremental_dispatch(incremental_checks, case):
+    line = incremental_checks(case)
+    assert line == 0, f"C++ incremental scheduling invariant failed at line {line}"

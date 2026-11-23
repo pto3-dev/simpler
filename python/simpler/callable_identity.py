@@ -82,6 +82,8 @@ def _sha256_hashid(data: bytes) -> str:
 
 
 def _platform_arch(platform: str) -> str:
+    if platform == "a1":
+        return "a1"
     if platform in ("a2a3", "a2a3sim"):
         return "a2a3"
     if platform in ("a5", "a5sim"):

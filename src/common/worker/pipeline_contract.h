@@ -44,7 +44,28 @@
  * declare several resources of one kind.
  */
 // Accept the raw mode value so unknown values can be rejected before an enum cast.
+// A static A1 device root has no AICPU executor or pooled scheduler arena.
+// Version two admits exactly that topology; version-one rules remain intact.
+inline bool is_static_root_pipeline_contract(const PipelineContract *contract) {
+    if (!contract || contract->abi_version != PTO_PIPELINE_STATIC_ROOT_ABI_VERSION ||
+        contract->resource_count != 2 || contract->pipeline_depth != 1) return false;
+    uint32_t args = 0, stream = 0;
+    for (uint32_t i = 0; i < contract->resource_count; ++i) {
+        const auto &resource = contract->resources[i];
+        if (resource.bytes_per_copy != 0) return false;
+        if (resource.kind == PTO_PIPELINE_TASK_ARGS && resource.resource_class == PTO_PIPELINE_HOST_PER_RUN)
+            ++args;
+        else if (resource.kind == PTO_PIPELINE_AICORE_STREAM && resource.resource_class == PTO_PIPELINE_EXEC_HANDLE)
+            ++stream;
+        else return false;
+    }
+    return args == 1 && stream == 1;
+}
+
 inline bool is_valid_pipeline_contract(const PipelineContract *contract, uint32_t mode) {
+    if (contract && contract->abi_version == PTO_PIPELINE_STATIC_ROOT_ABI_VERSION)
+        return mode == SIMPLER_MODE_PROGRAM && is_static_root_pipeline_contract(contract);
+
     if ((mode != SIMPLER_MODE_PROGRAM && mode != SIMPLER_MODE_KERNEL) || contract == nullptr ||
         contract->abi_version != PTO_PIPELINE_CONTRACT_ABI_VERSION ||
         contract->resource_count > PTO_PIPELINE_MAX_RESOURCES || contract->pipeline_depth == 0) {
@@ -129,6 +150,9 @@ inline bool has_serviceable_arena_topology(const PipelineContract &contract) {
 
 // Each execution role is supplied exactly once.
 inline bool has_serviceable_stream_topology(const PipelineContract &contract) {
+    if (contract.abi_version == PTO_PIPELINE_STATIC_ROOT_ABI_VERSION)
+        return is_static_root_pipeline_contract(&contract);
+
     if (contract.resource_count > PTO_PIPELINE_MAX_RESOURCES) return false;
     constexpr uint32_t STREAM_KINDS[] = {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_AICORE_STREAM};
     for (uint32_t kind : STREAM_KINDS) {

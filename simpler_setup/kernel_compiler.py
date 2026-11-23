@@ -261,7 +261,16 @@ class KernelCompiler:
             [runtime_dir, platform_host_dir, platform_include_dir]
         """
         if self.platform == "a1":
-            raise ValueError("A1 supports compile_single_launch; graph orchestration is not available")
+            if runtime_name != "host_build_graph":
+                raise ValueError("A1 orchestration requires host_build_graph")
+            return [
+                str(self.project_root / "src/a1/runtime/host_build_graph/orchestration"),
+                str(self.project_root / "src/common/host_build_graph/host/orchestration"),
+                str(self.project_root / "src/common/host_build_graph"),
+                str(self.project_root / "src/common"),
+                str(self.project_root / "src/common/task_interface"),
+                str(self.project_root / "src/common/platform/include"),
+            ]
 
         # Map platform to runtime architecture
         if self.platform in ("a2a3", "a2a3sim"):
@@ -335,7 +344,9 @@ class KernelCompiler:
             (include_dirs, source_files) — both as absolute paths, or ([], [])
         """
         if self.platform == "a1":
-            raise ValueError("A1 supports compile_single_launch; graph orchestration is not available")
+            if runtime_name != "host_build_graph":
+                raise ValueError("A1 orchestration requires host_build_graph")
+            return [], [str(self.project_root / "src/common/host_build_graph/host/orchestration/orch_binding.cpp"), str(self.project_root / "src/common/task_interface/assert_compat.cpp")]
 
         # Map platform to runtime architecture
         if self.platform in ("a2a3", "a2a3sim"):
@@ -398,7 +409,7 @@ class KernelCompiler:
         """
         include_dirs = self.get_orchestration_include_dirs(runtime_name)
         config_include_dirs, config_sources = self._get_orchestration_config(runtime_name)
-        platform_sources = self._get_orchestration_platform_sources()
+        platform_sources = [] if self.platform == "a1" else self._get_orchestration_platform_sources()
         if self._orchestration_toolchain(runtime_name).is_host:
             include_dirs.append(str(self.project_root / "src" / "common" / "log" / "include"))
             host_log_dir = self.project_root / "src" / "common" / "log"
@@ -410,7 +421,9 @@ class KernelCompiler:
 
     def _orchestration_toolchain(self, runtime_name: str) -> Union[GxxToolchain, Aarch64GxxToolchain]:
         if self.platform == "a1":
-            raise ValueError("A1 graph orchestration is not available")
+            if runtime_name != "host_build_graph":
+                raise ValueError("A1 orchestration requires host_build_graph")
+            return self.host_gxx
         if runtime_name == "host_build_graph":
             return self.host_gxx
         if runtime_name == "tensormap_and_ringbuffer":

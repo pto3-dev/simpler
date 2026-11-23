@@ -46,6 +46,9 @@ static_assert(std::is_standard_layout_v<HostTensorArg> && std::is_trivially_copy
 static_assert(sizeof(HostTensorArg) == 48);
 static_assert(static_cast<uint32_t>(DataType::FLOAT32) == 0);
 static_assert(static_cast<uint32_t>(DataType::FLOAT16) == 1);
+static_assert(static_cast<uint32_t>(DataType::BFLOAT16) == 6);
+static_assert(static_cast<uint32_t>(DataType::INT32) == 2);
+static_assert(static_cast<uint32_t>(DataType::INT8) == 4);
 using KernelTensor = simpler::tmr::Tensor;
 static_assert(std::is_standard_layout_v<KernelTensor> && std::is_trivially_copyable_v<KernelTensor>);
 static_assert(sizeof(KernelTensor) == 128);
@@ -89,14 +92,28 @@ struct DeviceFree {
 };
 using DeviceAllocation = std::unique_ptr<void, DeviceFree>;
 
+uint64_t ElementBytes(uint32_t dtype) {
+    switch (static_cast<DataType>(dtype)) {
+    case DataType::FLOAT32:
+    case DataType::INT32:
+        return 4;
+    case DataType::FLOAT16:
+    case DataType::BFLOAT16:
+        return 2;
+    case DataType::INT8:
+        return 1;
+    case DataType::INT64:
+        return 8;
+    default:
+        throw std::invalid_argument("A1 storage requires FP16, FP32, BF16, INT32, INT8 or INT64");
+    }
+}
+
 void Validate(const HostTensorArg &arg) {
     if (!arg.address || arg.rank == 0 || arg.rank > MAX_TENSOR_DIMS) {
         throw std::invalid_argument("invalid host tensor address or rank");
     }
-    if (arg.dtype != static_cast<uint32_t>(DataType::FLOAT16) &&
-        arg.dtype != static_cast<uint32_t>(DataType::FLOAT32)) {
-        throw std::invalid_argument("A1 single launch requires FP16 or FP32");
-    }
+    const uint64_t element_bytes = ElementBytes(arg.dtype);
     uint64_t elements = 1;
     for (uint32_t i = 0; i < arg.rank; ++i) {
         if (!arg.shape[i] || elements > std::numeric_limits<uint32_t>::max() / arg.shape[i]) {
@@ -104,7 +121,6 @@ void Validate(const HostTensorArg &arg) {
         }
         elements *= arg.shape[i];
     }
-    const uint64_t element_bytes = arg.dtype == static_cast<uint32_t>(DataType::FLOAT16) ? 2 : 4;
     if (arg.bytes != elements * element_bytes || arg.address > UINT64_MAX - arg.bytes) {
         throw std::invalid_argument("host tensor byte extent does not match its shape");
     }
@@ -565,7 +581,7 @@ private:
             throw std::invalid_argument("resident tensor is not owned by this session");
         }
         const auto &buffer = resident_[id - 1];
-        const uint64_t element_bytes = arg.tensor.dtype == static_cast<uint32_t>(DataType::FLOAT16) ? 2 : 4;
+        const uint64_t element_bytes = ElementBytes(arg.tensor.dtype);
         if (arg.tensor.dtype != buffer.dtype || arg.offset % element_bytes || arg.tensor.bytes > buffer.bytes ||
             arg.offset > buffer.bytes - arg.tensor.bytes) {
             throw std::invalid_argument("resident tensor view exceeds its allocation or changes dtype");
@@ -612,6 +628,113 @@ private:
     aclrtStream stream_ = nullptr;
     void *kernel_ = nullptr;
     std::vector<DeviceAllocation> allocations_;
+    std::mutex mutex_;
+};
+
+class BorrowedLaunch {
+public:
+    BorrowedLaunch(const void *binary, uint64_t bytes, int32_t device) :
+        object_(static_cast<const char *>(binary), static_cast<const char *>(binary) + bytes) {
+        Check(aclrtGetCurrentContext(&context_), "get borrowed context");
+        int32_t current_device = -1;
+        Check(aclrtGetDevice(&current_device), "get borrowed device");
+        const char *soc = aclrtGetSocName();
+        if (!context_ || current_device != device || !soc || std::string(soc).find("Ascend310P") != 0)
+            throw std::invalid_argument("borrowed launch requires the current Ascend310P device/context");
+        rtDevBinary_t image{};
+        image.magic = RT_DEV_BINARY_MAGIC_ELF;
+        image.data = object_.data();
+        image.length = object_.size();
+        Check(rtRegisterAllKernel(&image, &kernel_), "register borrowed kernel");
+    }
+
+    uint32_t Prepare(const HostTensorArg *args, uint32_t count, uint32_t blocks) {
+        if (!args || count == 0 || count > 64 || blocks == 0 || blocks > 8)
+            throw std::invalid_argument("borrowed launch requires 1..64 tensors and 1..8 blocks");
+        std::lock_guard<std::mutex> lock(mutex_);
+        RequireCurrentContext();
+        if (calls_.size() >= 4096) throw std::invalid_argument("borrowed launch permits at most 4096 bindings");
+        std::vector<KernelTensor> descriptors(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            Validate(args[i]);
+            descriptors[i].init_external(
+                reinterpret_cast<void *>(args[i].address), args[i].bytes, args[i].shape, args[i].rank,
+                static_cast<DataType>(args[i].dtype), 0, false, AddressSpace::DEVICE
+            );
+        }
+        Binding call;
+        call.blocks = blocks;
+        void *descriptor_pointer = nullptr, *slot_pointer = nullptr;
+        const uint64_t descriptor_bytes = count * sizeof(KernelTensor), slot_bytes = count * sizeof(uint64_t);
+        Check(
+            aclrtMalloc(&descriptor_pointer, descriptor_bytes, ACL_MEM_MALLOC_NORMAL_ONLY),
+            "allocate borrowed descriptors"
+        );
+        call.descriptors.reset(descriptor_pointer);
+        Check(aclrtMalloc(&slot_pointer, slot_bytes, ACL_MEM_MALLOC_NORMAL_ONLY), "allocate borrowed slots");
+        call.slots.reset(slot_pointer);
+        Check(
+            aclrtMemcpy(
+                descriptor_pointer, descriptor_bytes, descriptors.data(), descriptor_bytes, ACL_MEMCPY_HOST_TO_DEVICE
+            ),
+            "upload borrowed descriptors"
+        );
+        std::vector<uint64_t> slots(count);
+        for (uint32_t i = 0; i < count; ++i)
+            slots[i] = reinterpret_cast<uint64_t>(descriptor_pointer) + i * sizeof(KernelTensor);
+        Check(
+            aclrtMemcpy(slot_pointer, slot_bytes, slots.data(), slot_bytes, ACL_MEMCPY_HOST_TO_DEVICE),
+            "upload borrowed slots"
+        );
+        calls_.push_back(std::move(call));
+        return calls_.size();
+    }
+
+    void Enqueue(uint32_t id, aclrtStream stream) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        RequireCurrentContext();
+        if (!stream || id == 0 || id > calls_.size())
+            throw std::invalid_argument("borrowed launch requires a prepared binding and a caller stream");
+        const auto &call = calls_[id - 1];
+        uint64_t entry = reinterpret_cast<uint64_t>(call.slots.get());
+        rtArgsEx_t args{};
+        args.args = &entry;
+        args.argsSize = sizeof(entry);
+        rtTaskCfgInfo_t config{};
+        config.schemMode = RT_SCHEM_MODE_BATCH;
+        Check(
+            rtKernelLaunchWithHandleV2(kernel_, 0, call.blocks, &args, nullptr, stream, &config),
+            "enqueue borrowed kernel"
+        );
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!kernel_) return;
+        ContextGuard context(context_);
+        Check(aclrtSynchronizeDeviceWithTimeout(5000), "drain borrowed context before close");
+        calls_.clear();
+        Check(rtDevBinaryUnRegister(kernel_), "unregister borrowed kernel");
+        kernel_ = nullptr;
+        context.Restore();
+    }
+
+private:
+    void RequireCurrentContext() const {
+        if (!kernel_) throw std::runtime_error("borrowed launch session is closed");
+        aclrtContext current = nullptr;
+        Check(aclrtGetCurrentContext(&current), "get caller context");
+        if (current != context_) throw std::invalid_argument("borrowed launch current context mismatch");
+    }
+    struct Binding {
+        DeviceAllocation descriptors;
+        DeviceAllocation slots;
+        uint32_t blocks;
+    };
+    std::vector<char> object_;
+    aclrtContext context_ = nullptr;
+    void *kernel_ = nullptr;
+    std::vector<Binding> calls_;
     std::mutex mutex_;
 };
 
@@ -723,5 +846,39 @@ extern "C" int simpler_a1_rebuild_graph(void *session, uint32_t id) {
     return Invoke([&] {
         if (!session) throw std::invalid_argument("single launch session is closed");
         static_cast<SingleLaunch *>(session)->RebuildGraph(id);
+    });
+}
+
+extern "C" int simpler_a1_borrow_create(const void *binary, uint64_t bytes, int32_t device, void **result) {
+    return Invoke([&] {
+        if (!binary || bytes < 4 || bytes > UINT32_MAX || !result || device < 0 ||
+            std::memcmp(binary, "\177ELF", 4) != 0)
+            throw std::invalid_argument("invalid borrowed A1 ELF object or device");
+        *result = new BorrowedLaunch(binary, bytes, device);
+    });
+}
+
+extern "C" int
+simpler_a1_borrow_prepare(void *session, const HostTensorArg *args, uint32_t count, uint32_t blocks, uint32_t *result) {
+    return Invoke([&] {
+        if (!session || !result) throw std::invalid_argument("invalid borrowed launch binding");
+        *result = static_cast<BorrowedLaunch *>(session)->Prepare(args, count, blocks);
+    });
+}
+
+extern "C" int simpler_a1_borrow_enqueue(void *session, uint32_t id, void *stream) {
+    return Invoke([&] {
+        if (!session) throw std::invalid_argument("borrowed launch session is closed");
+        static_cast<BorrowedLaunch *>(session)->Enqueue(id, stream);
+    });
+}
+
+extern "C" int simpler_a1_borrow_close(void *session) {
+    return Invoke([&] {
+        if (session) {
+            auto *runner = static_cast<BorrowedLaunch *>(session);
+            runner->Close();
+            delete runner;
+        }
     });
 }

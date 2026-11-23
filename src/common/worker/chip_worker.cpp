@@ -487,8 +487,10 @@ void ChipWorker::init(
     bool borrowed_init_attempted = false;
     int init_rc = 0;
     try {
-        std::vector<uint8_t> aicpu_bytes = read_binary_file(aicpu_path);
-        std::vector<uint8_t> aicore_bytes = read_binary_file(aicore_path);
+        std::vector<uint8_t> aicpu_bytes;
+        if (!aicpu_path.empty()) aicpu_bytes = read_binary_file(aicpu_path);
+        std::vector<uint8_t> aicore_bytes;
+        if (!aicore_path.empty()) aicore_bytes = read_binary_file(aicore_path);
         // dispatcher_path is empty on sim (no dispatcher) and on tests that
         // exercise _ChipWorker.init directly without a RuntimeBinaries.
         // simpler_init treats a null/empty buffer as "no dispatcher" — onboard
@@ -831,6 +833,7 @@ void ChipWorker::clear_runtime_binding() {
     kernel_init_fn_ = nullptr;
     kernel_prepare_callable_fn_ = nullptr;
     kernel_launch_fn_ = nullptr;
+    graph_run_bufs_.clear();
     runtime_bufs_.clear();
     pipeline_generations_.reset();
     pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
@@ -1151,40 +1154,203 @@ void ChipWorker::close_chip_run_lane() {
 ChipWorkerNativeRun
 ChipWorker::prepare_graph_run(int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config) {
     validate_execution_context();
+    if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
+    config.validate();
     if (config.diagnostics_any()) throw std::runtime_error("graph replay does not support per-run diagnostics");
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         if (!args.tensor(i).is_device_memory()) {
             throw std::runtime_error("graph replay requires device-owned tensor arguments");
         }
     }
-    auto run = prepare_native_run_on_slot(callable_id, &args, config, 0, 0, 0, 0, nullptr, 0, false, {});
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (!native_runs_.empty()) throw std::runtime_error("graph preparation requires all native runs to be finalized");
+    auto prepare = load_symbol<decltype(&simpler_prepare_graph_segment)>(lib_handle_, "simpler_prepare_graph_segment");
+    auto arm = load_symbol<decltype(&simpler_prepare_graph_run)>(lib_handle_, "simpler_prepare_graph_run");
+    const uint64_t epoch = next_native_run_epoch();
+    const ChipWorkerNativeRun run{std::numeric_limits<uint32_t>::max(), 0, epoch, 0, 0};
+    auto entry = graph_run_bufs_.try_emplace(epoch, get_runtime_size_fn_(), get_runtime_alignment_fn_()).first;
+    void *storage = entry->second.storage.data();
+    const NativeRunDescriptor descriptor{0, 0, 0, 0, 0, epoch, nullptr, 0};
+    bool prepared = false;
     try {
-        void *storage = nullptr;
-        NativeRunOpLease held;
-        const auto lease = acquire_native_run_op(run, NativeRunOp::GraphPrepare, &storage, nullptr, &held);
-        if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "prepare_graph_run");
-        auto fn = load_symbol<decltype(&simpler_prepare_graph_run)>(lib_handle_, "simpler_prepare_graph_run");
-        int rc = fn(device_ctx_, storage);
+        int rc = prepare(device_ctx_, storage, callable_id, &args, &config, &descriptor);
+        if (rc != 0) throw std::runtime_error("prepare_graph_segment failed with code " + std::to_string(rc));
+        prepared = true;
+        rc = arm(device_ctx_, storage);
         if (rc != 0) throw std::runtime_error("prepare_graph_run failed with code " + std::to_string(rc));
-        std::lock_guard<std::mutex> lk(native_run_mu_);
-        native_runs_.at(run.run_epoch)->phase = NativeRunPhase::GRAPH_READY;
     } catch (...) {
-        finalize_native_run(run);
-        throw;
+        const auto primary = std::current_exception();
+        if (!prepared && read_run_storage_tag(storage) == RunStorageTag::Destroyed) {
+            graph_run_bufs_.erase(entry);
+        } else {
+            try {
+                (void)finalize_run_fn_(device_ctx_, storage);
+                if (read_run_storage_tag(storage) == RunStorageTag::Destroyed) graph_run_bufs_.erase(entry);
+                else entry->second.destruction_unknown = true;
+            } catch (...) {
+                entry->second.destruction_unknown = true;
+            }
+        }
+        std::rethrow_exception(primary);
     }
     return run;
 }
 
+void *ChipWorker::graph_run_storage_locked(const ChipWorkerNativeRun &run) {
+    const auto entry = graph_run_bufs_.find(run.run_epoch);
+    if (run.slot_id != std::numeric_limits<uint32_t>::max() || run.generation != 0 ||
+        run.run_id != 0 || run.dispatch_id != 0 || entry == graph_run_bufs_.end() ||
+        entry->second.destruction_unknown)
+        throw std::runtime_error("graph run token is stale or unprepared");
+    return entry->second.storage.data();
+}
+
 void ChipWorker::enqueue_graph_run(const ChipWorkerNativeRun &run, uint64_t stream) {
     validate_execution_context();
-    if (stream == 0) throw std::runtime_error("graph run requires a stream");
-    void *storage = nullptr;
-    NativeRunOpLease held;
-    const auto lease = acquire_native_run_op(run, NativeRunOp::GraphEnqueue, &storage, nullptr, &held);
-    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "enqueue_graph_run");
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    void *storage = graph_run_storage_locked(run);
+    if (stream == 0) throw std::invalid_argument("graph enqueue requires a caller stream");
     auto fn = load_symbol<decltype(&simpler_enqueue_graph_run)>(lib_handle_, "simpler_enqueue_graph_run");
-    int rc = fn(device_ctx_, storage, reinterpret_cast<void *>(stream));
+    const int rc = fn(device_ctx_, storage, reinterpret_cast<void *>(stream));
     if (rc != 0) throw std::runtime_error("enqueue_graph_run failed with code " + std::to_string(rc));
+}
+
+std::pair<uint64_t, uint64_t> ChipWorker::prepare_chip_swimlane(
+    const ChipWorkerNativeRun &run, const CallConfig &config) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    void *storage = graph_run_storage_locked(run);
+    using Prepare = int (*)(DeviceContextHandle, RuntimeHandle, const CallConfig *, uint64_t *, uint64_t *);
+    auto prepare = reinterpret_cast<Prepare>(dlsym(lib_handle_, "simpler_prepare_chip_swimlane"));
+    if (!prepare) throw UnsupportedRuntimeOperation("runtime does not support prepared chip swimlane");
+    uint64_t address = 0, bytes = 0;
+    const int rc = prepare(device_ctx_, storage, &config, &address, &bytes);
+    if (rc != 0) throw std::runtime_error("prepare_chip_swimlane failed with code " + std::to_string(rc));
+    return {address, bytes};
+}
+
+std::pair<uint64_t, uint32_t> ChipWorker::static_graph_binding(const ChipWorkerNativeRun &run) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    void *storage = graph_run_storage_locked(run);
+    auto fn = reinterpret_cast<decltype(&simpler_static_graph_binding)>(
+        dlsym(lib_handle_, "simpler_static_graph_binding"));
+    if (!fn) throw UnsupportedRuntimeOperation("runtime does not support static-root bindings");
+    uint64_t slots = 0;
+    uint32_t cores = 0;
+    const int rc = fn(device_ctx_, storage, &slots, &cores);
+    if (rc != 0) throw std::runtime_error("static_graph_binding failed with code " + std::to_string(rc));
+    return {slots, cores};
+}
+
+std::pair<std::vector<SimplerRecordedGraphTask>, std::vector<uint32_t>>
+ChipWorker::recorded_graph_plan(const ChipWorkerNativeRun &run) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    void *storage = graph_run_storage_locked(run);
+    auto fn = reinterpret_cast<decltype(&simpler_recorded_graph_plan)>(
+        dlsym(lib_handle_, "simpler_recorded_graph_plan"));
+    if (!fn) throw UnsupportedRuntimeOperation("runtime does not expose a recorded artifact plan");
+    SimplerRecordedGraphPlan snapshot{};
+    snapshot.version = SIMPLER_RECORDED_GRAPH_PLAN_VERSION;
+    int rc = fn(device_ctx_, storage, &snapshot);
+    if (rc != 0) throw std::runtime_error("recorded_graph_plan count query failed with code " + std::to_string(rc));
+    if (snapshot.version != SIMPLER_RECORDED_GRAPH_PLAN_VERSION || snapshot.reserved)
+        throw std::runtime_error("recorded_graph_plan returned an incompatible snapshot");
+    std::pair<std::vector<SimplerRecordedGraphTask>, std::vector<uint32_t>> result;
+    result.first.resize(snapshot.task_count);
+    result.second.resize(snapshot.edge_count);
+    snapshot.task_capacity = snapshot.task_count;
+    snapshot.edge_capacity = snapshot.edge_count;
+    snapshot.tasks = result.first.data();
+    snapshot.edges = result.second.data();
+    rc = fn(device_ctx_, storage, &snapshot);
+    if (rc != 0) throw std::runtime_error("recorded_graph_plan copy failed with code " + std::to_string(rc));
+    if (snapshot.task_count != result.first.size() || snapshot.edge_count != result.second.size())
+        throw std::runtime_error("recorded_graph_plan changed after preparation");
+    return result;
+}
+
+std::pair<uint64_t, uint64_t> ChipWorker::prepare_dependency_graph(const ChipWorkerNativeRun &run,
+    const std::string &root_image, const std::vector<int32_t> &functions,
+    const std::string &dispatcher, const std::string &inner) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    void *storage = graph_run_storage_locked(run);
+    if (functions.empty() || functions.size() > 65536)
+        throw std::invalid_argument("dependency root requires 1..65536 function bindings");
+    auto fn = reinterpret_cast<decltype(&simpler_prepare_dependency_graph)>(
+        dlsym(lib_handle_, "simpler_prepare_dependency_graph"));
+    if (!fn) throw UnsupportedRuntimeOperation("runtime does not support device dependency dispatch");
+    uint64_t wire = 0, bytes = 0;
+    const int rc = fn(device_ctx_, storage, root_image.data(), root_image.size(), functions.data(), functions.size(),
+                      dispatcher.data(), dispatcher.size(), inner.data(), inner.size(), &wire, &bytes);
+    if (rc != 0) throw std::runtime_error("prepare_dependency_graph failed with code " + std::to_string(rc));
+    return {wire, bytes};
+}
+
+std::pair<uint64_t, uint64_t> ChipWorker::prepare_dependency_graph_group(const ChipWorkerNativeRun &root,
+    const std::vector<ChipWorkerNativeRun> &children, const std::vector<std::vector<int32_t>> &functions,
+    const std::vector<std::vector<uint32_t>> &root_cases, uint32_t function_count,
+    const std::string &dispatcher, const std::string &inner,
+    const std::vector<uint32_t> &logical_task_kinds) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    void *storage = graph_run_storage_locked(root);
+    if (children.empty() || children.size() > 65536 || children.size() != functions.size() ||
+        children.size() != root_cases.size() || !function_count || function_count > 65536)
+        throw std::invalid_argument("dependency group requires matching child/function/case bindings");
+    if (!logical_task_kinds.empty() &&
+        (logical_task_kinds.size() != function_count ||
+         std::any_of(logical_task_kinds.begin(), logical_task_kinds.end(), [](uint32_t kind) { return kind > 1; })))
+        throw std::invalid_argument("per-core dispatch requires one AIC/AIV kind per linked function");
+    std::vector<SimplerDependencyGraphFragment> fragments;
+    fragments.reserve(children.size());
+    for (size_t i = 0; i < children.size(); ++i) {
+        if (children[i].run_epoch >= root.run_epoch || functions[i].empty() || functions[i].size() > 65536 ||
+            functions[i].size() != root_cases[i].size())
+            throw std::invalid_argument("dependency children must precede their root and have matching maps");
+        fragments.push_back({graph_run_storage_locked(children[i]), functions[i].data(), root_cases[i].data(),
+                             static_cast<uint32_t>(functions[i].size()), 0});
+    }
+    uint64_t wire = 0, bytes = 0;
+    int rc;
+    if (logical_task_kinds.empty()) {
+        auto fn = reinterpret_cast<decltype(&simpler_prepare_dependency_graph_group)>(
+            dlsym(lib_handle_, "simpler_prepare_dependency_graph_group"));
+        if (!fn) throw UnsupportedRuntimeOperation("runtime does not support grouped dependency dispatch");
+        rc = fn(device_ctx_, storage, fragments.data(), static_cast<uint32_t>(fragments.size()), function_count,
+                dispatcher.data(), dispatcher.size(), inner.data(), inner.size(), &wire, &bytes);
+    } else {
+        auto fn = reinterpret_cast<decltype(&simpler_prepare_per_core_dependency_graph_group)>(
+            dlsym(lib_handle_, "simpler_prepare_per_core_dependency_graph_group"));
+        if (!fn) throw UnsupportedRuntimeOperation("runtime does not support per-core grouped dependency dispatch");
+        rc = fn(device_ctx_, storage, fragments.data(), static_cast<uint32_t>(fragments.size()), function_count,
+                logical_task_kinds.data(), dispatcher.data(), dispatcher.size(), inner.data(), inner.size(), &wire, &bytes);
+    }
+    if (rc != 0) throw std::runtime_error("prepare_dependency_graph_group failed with code " + std::to_string(rc));
+    return {wire, bytes};
+}
+
+void ChipWorker::pin_static_graph_children(const ChipWorkerNativeRun &root,
+                                          const std::vector<ChipWorkerNativeRun> &children) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    void *storage = graph_run_storage_locked(root);
+    if (children.empty() || children.size() > 65536)
+        throw std::invalid_argument("static root requires 1..65536 child bindings");
+    std::vector<RuntimeHandle> handles;
+    handles.reserve(children.size());
+    for (const auto &child : children) {
+        if (child.run_epoch >= root.run_epoch)
+            throw std::invalid_argument("static child preparation must precede its root");
+        handles.push_back(graph_run_storage_locked(child));
+    }
+    auto fn = reinterpret_cast<decltype(&simpler_static_graph_pin_children)>(
+        dlsym(lib_handle_, "simpler_static_graph_pin_children"));
+    if (!fn) throw UnsupportedRuntimeOperation("runtime does not support static-root child ownership");
+    const int rc = fn(device_ctx_, storage, handles.data(), static_cast<uint32_t>(handles.size()));
+    if (rc != 0) throw std::runtime_error("pin_static_graph_children failed with code " + std::to_string(rc));
 }
 
 void ChipWorker::validate_execution_context() const {
@@ -1205,6 +1371,8 @@ void ChipWorker::abandon_after_failed_teardown(std::exception_ptr error) noexcep
     }
     for (auto &storage : runtime_bufs_)
         storage.abandon();
+    for (auto &entry : graph_run_bufs_)
+        entry.second.storage.abandon();
     // device_ctx_ and lib_handle_ remain live for the process lifetime.
 }
 
@@ -1559,6 +1727,25 @@ void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
 
 void ChipWorker::finalize_native_run(const ChipWorkerNativeRun &run) {
     validate_execution_context();
+    if (run.slot_id == std::numeric_limits<uint32_t>::max()) {
+        std::lock_guard<std::mutex> lk(native_run_mu_);
+        const auto entry = graph_run_bufs_.find(run.run_epoch);
+        if (entry == graph_run_bufs_.end() || entry->second.destruction_unknown)
+            throw std::runtime_error("graph run token is stale or its destruction is unproven");
+        int rc = 0;
+        try {
+            rc = finalize_run_fn_(device_ctx_, entry->second.storage.data());
+        } catch (...) {
+            entry->second.destruction_unknown = true;
+            throw;
+        }
+        const auto tag = read_run_storage_tag(entry->second.storage.data());
+        if (tag == RunStorageTag::Destroyed) graph_run_bufs_.erase(entry);
+        else if (tag != RunStorageTag::Canonical || rc == 0) entry->second.destruction_unknown = true;
+        if (rc != 0 || tag != RunStorageTag::Destroyed)
+            throw std::runtime_error("graph finalization did not prove destruction; code " + std::to_string(rc));
+        return;
+    }
     if (run.slot_id >= runtime_bufs_.size()) {
         throw std::runtime_error("native-run token slot is outside the runtime PipelineContract");
     }
@@ -1829,6 +2016,29 @@ void ChipWorker::cleanup_native_runs_noexcept() noexcept {
     if (device_ctx_ == nullptr || finalize_run_fn_ == nullptr) {
         return;
     }
+    try {
+        std::lock_guard<std::mutex> lk(native_run_mu_);
+        for (;;) {
+            // Static roots retain older child bindings. Newest-first teardown
+            // releases those pins before children, without allocating in cleanup.
+            auto it = graph_run_bufs_.end();
+            for (auto candidate = graph_run_bufs_.begin(); candidate != graph_run_bufs_.end(); ++candidate) {
+                if (candidate->second.destruction_unknown) continue;
+                if (it == graph_run_bufs_.end() || candidate->first > it->first) it = candidate;
+            }
+            if (it == graph_run_bufs_.end()) break;
+            try {
+                (void)finalize_run_fn_(device_ctx_, it->second.storage.data());
+                if (read_run_storage_tag(it->second.storage.data()) == RunStorageTag::Destroyed) {
+                    it = graph_run_bufs_.erase(it);
+                    continue;
+                }
+            } catch (...) {
+            }
+            it->second.destruction_unknown = true;
+        }
+    } catch (...) {
+    }
     // One eligible run at a time, re-found under the lock each round: no container is built, so
     // this path allocates nothing, and the finalization below is the same protocol a caller's
     // finalize runs. Progress is guaranteed because teardown mode leaves every run it touches
@@ -1857,6 +2067,12 @@ void ChipWorker::cleanup_native_runs_noexcept() noexcept {
 size_t ChipWorker::abandon_unproven_native_run_storage() noexcept {
     std::lock_guard<std::mutex> lk(native_run_mu_);
     size_t abandoned = 0;
+    for (auto &entry : graph_run_bufs_) {
+        if (entry.second.storage.data() != nullptr) {
+            entry.second.storage.abandon();
+            ++abandoned;
+        }
+    }
     for (const auto &entry : native_runs_) {
         const uint32_t slot = entry.second->slot_id;
         if (slot >= runtime_bufs_.size()) continue;
@@ -1878,7 +2094,7 @@ size_t ChipWorker::unproven_native_run_count() const noexcept {
     // proved it, so whatever is left after a teardown sweep is exactly what could not be closed —
     // isolated, reserved by a finalization still running, or never past preparation.
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    return native_runs_.size();
+    return native_runs_.size() + graph_run_bufs_.size();
 }
 
 void ChipWorker::unregister_callable(int32_t callable_id) {

@@ -29,6 +29,8 @@
 #include <stdlib.h>
 
 #include <new>
+#include <algorithm>
+#include <limits>
 
 #include "assert_compat.h"
 #include "common/unified_log.h"
@@ -227,3 +229,28 @@ ChipTensorMapProfilingData chip_tensormap_get_profiling() {
     return d;
 }
 #endif
+
+
+bool ChipTensorMap::reserve(int32_t additional_entries, int32_t required_tasks) {
+    if (additional_entries < 0 || required_tasks <= 0 ||
+        additional_entries > INT32_MAX - current_used()) return false;
+    const int32_t needed = current_used() + additional_entries;
+    if (buckets && pool_size >= needed && max_tasks >= required_tasks) return true;
+    const auto grow = [](int32_t old_size, int32_t wanted) {
+        return static_cast<int32_t>(std::max<int64_t>(wanted,
+            std::min<int64_t>(INT32_MAX, std::max<int64_t>(16, int64_t(old_size) * 2))));
+    };
+    ChipTensorMap next;
+    if (!next.init(num_buckets ? num_buckets : 2, grow(pool_size, needed), grow(max_tasks, required_tasks))) return false;
+    // No caller may retain entry pointers across reserve(). Reuse the original
+    // entry geometry directly, and rebuild every bucket/task pointer in next.
+    for (int32_t bucket = 0; bucket < num_buckets; ++bucket) {
+        for (auto *old = buckets[bucket]; old; old = old->next_in_bucket) {
+            auto *entry = next.new_entry();
+            *entry = *old;
+            next.link_entry(entry, old->buffer_addr, old->producer_task_id);
+        }
+    }
+    *this = std::move(next);
+    return true;
+}

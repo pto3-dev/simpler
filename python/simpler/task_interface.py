@@ -1479,6 +1479,7 @@ def _initialize_chip_runtime(
     workspace_budget_bytes: int = 0,
     manage_workspace: bool = False,
     requested_pipeline_depth: int = 0,
+    borrowed_context_generation: int | None = None,
 ) -> None:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
@@ -1492,8 +1493,8 @@ def _initialize_chip_runtime(
     # no dispatcher; onboard bootstrap consumes its actual binary path.
     impl.init(
         str(bins.host_path),
-        str(bins.aicpu_path),
-        str(bins.aicore_path),
+        "" if bins.aicpu_path is None else str(bins.aicpu_path),
+        "" if bins.aicore_path is None else str(bins.aicore_path),
         "" if dispatcher_path is None else str(dispatcher_path),
         int(device_id),
         prewarm_config,
@@ -1504,6 +1505,8 @@ def _initialize_chip_runtime(
         int(workspace_budget_bytes),
         bool(manage_workspace),
         int(requested_pipeline_depth),
+        **({"borrowed_context_generation": borrowed_context_generation}
+           if borrowed_context_generation is not None else {}),
     )
 
 
@@ -1554,6 +1557,8 @@ class ChipWorker:
         workspace_budget_bytes: int = 0,
         manage_workspace: bool = False,
         requested_pipeline_depth: int = 0,
+        *,
+        borrowed_context_generation: int | None = None,
     ):
         """Attach the calling thread to ``device_id``, load the host runtime
         library, and cache platform binaries.
@@ -1572,8 +1577,10 @@ class ChipWorker:
             bins: A `simpler_setup.runtime_builder.RuntimeBinaries` (or any
                 object exposing host_path / aicpu_path / aicore_path /
                 sim_context_path / dispatcher_path / sdma_warmup_path).
-                ``dispatcher_path`` is required for onboard platforms and
-                ignored on sim (set to None). ``sdma_warmup_path`` is optional
+                ``dispatcher_path`` is required for A2/A3 and A5 onboard
+                platforms. A1 static roots have no dispatcher, AICPU or
+                persistent AICore binary (set these paths to None).
+                The dispatcher is also ignored on sim. ``sdma_warmup_path`` is optional
                 everywhere: without it the first TPREFETCH_ASYNC pays the cold
                 SDMA control path instead of init absorbing it.
             log_level: Threshold (10=DEBUG, 20=INFO, 25=TIMING, 30=WARN,
@@ -1682,6 +1689,8 @@ class ChipWorker:
                 workspace_budget_bytes=workspace_budget_bytes,
                 manage_workspace=manage_workspace,
                 requested_pipeline_depth=requested_pipeline_depth,
+                **({"borrowed_context_generation": borrowed_context_generation}
+                   if borrowed_context_generation is not None else {}),
             )
             for slot_id, callable_obj in list(self._callable_registry.items()):
                 self._impl.register_callable(int(slot_id), callable_obj)
@@ -1916,16 +1925,16 @@ class ChipWorker:
             self._impl._validate_execution_context()
         with self._registry_lock:
             state = self._resolve_handle_locked(handle)
+            # A pinned graph can refuse unregistration. Keep the public handle
+            # and its ownership records intact until the backend accepts it.
+            if state.ref_count == 1 and self.initialized:
+                self._impl.unregister_callable(int(state.slot_id))
             self._live_handles.pop(handle._handle_id, None)
             state.ref_count -= 1
             if state.ref_count > 0:
                 return
-            slot_id = state.slot_id
-            self._callable_registry.pop(slot_id, None)
+            self._callable_registry.pop(state.slot_id, None)
             self._identity_registry.pop(state.digest, None)
-
-        if self.initialized:
-            self._impl.unregister_callable(int(slot_id))
 
     def _register_callable_at_slot(self, callable_id, callable):
         self._impl.register_callable(int(callable_id), callable)
@@ -1981,7 +1990,9 @@ class ChipWorker:
         Stop replay, drain all replay streams, and destroy the consumer graph
         before finalizing the returned token. Keep every argument's device
         storage alive until then. Preparation must run outside capture.
-        The runner is reserved exclusively for this graph's lifetime.
+        Serial segments may share this worker and a compatible scratch arena.
+        Prepare every segment before the first enqueue, keep replay serialized,
+        and finalize every token before reusing the worker for ordinary runs.
         """
         state = self._resolve_handle(handle)
         return self._impl._prepare_graph_run(state.slot_id, args, config or CallConfig())
@@ -1989,6 +2000,70 @@ class ChipWorker:
     def enqueue_graph_run(self, run, stream):
         """Enqueue without host synchronization on a caller-owned NPU stream."""
         self._impl._enqueue_graph_run(run, int(stream))
+
+    def prepare_chip_swimlane(self, run, config: CallConfig) -> tuple[int, int]:
+        """Enable A1 per-core records before first enqueue with a level-4 config.
+
+        The returned device address and size are borrowed from the root token.
+        Drain replay before reading them and keep the root alive through export.
+        A1 timestamps use the scheduler-published sampled clock. The exporter
+        records the clock source and measured maximum refresh gap.
+        """
+        return self._impl._prepare_chip_swimlane(run, config)
+
+    def static_graph_binding(self, run) -> tuple[int, int]:
+        """Borrow the argument-slot address and core count for a prepared A1 root."""
+        return self._impl._static_graph_binding(run)
+
+    def recorded_graph_plan(self, run) -> tuple[list[_ti_module.RecordedGraphTask], list[int]]:
+        """Copy recorded task metadata and CSR fanout edges from a prepared artifact.
+
+        Argument-slot addresses are borrowed. A consuming device root must pin
+        this prepared child before enqueue. Other runtimes may reject this
+        optional introspection operation.
+        """
+        return self._impl._recorded_graph_plan(run)
+
+    def prepare_dependency_graph(self, run, root: bytes, functions: list[int],
+                                 dispatcher: bytes, inner: bytes) -> tuple[int, int]:
+        """Prepare owned device dispatch before enqueue and outside graph capture.
+
+        Root switch case i implements artifact kernel ID functions[i]. The run
+        retains all intermediate tensors, mailbox storage and dispatcher resources.
+        Returns a borrowed read-only mailbox address/size for diagnostics; it becomes
+        invalid when the run is finalized. Enqueue performs no allocation or host wait.
+        """
+        return self._impl._prepare_dependency_graph(run, root, list(functions), dispatcher, inner)
+
+    def prepare_dependency_graph_group(
+        self, root, children, mappings: list[dict[int, int]], function_count: int,
+        dispatcher: bytes, inner: bytes, *, logical_task_kinds: list[int] | None = None,
+    ) -> tuple[int, int]:
+        """Join serial artifact plans under one newer device root before capture.
+
+        Each mapping translates one child's function IDs to linked root cases.
+        The runtime validates and pins all children atomically, preserving their
+        argument buffers and internal dependencies. Fragment sinks gate the next
+        fragment's sources. The returned read-only mailbox is borrowed until root
+        finalization. Enqueue allocates nothing and performs no host wait.
+        When logical_task_kinds is supplied, the A1 per-core scheduler receives
+        each function's original AIC/AIV kind (0/1). Every logical part keeps its
+        recorded block count; full completion drains remain enabled.
+        """
+        if logical_task_kinds is not None and (
+            len(logical_task_kinds) != function_count
+            or any(type(kind) is not int or kind not in (0, 1) for kind in logical_task_kinds)
+        ):
+            raise ValueError("per-core dispatch requires one AIC/AIV kind per linked function")
+        return self._impl._prepare_dependency_graph_group(
+            root, list(children), [list(mapping) for mapping in mappings],
+            [list(mapping.values()) for mapping in mappings], function_count, dispatcher, inner,
+            [] if logical_task_kinds is None else list(logical_task_kinds),
+        )
+
+    def pin_static_graph_children(self, root, children) -> None:
+        """Retain prepared child metadata until the consuming static root closes."""
+        self._impl._pin_static_graph_children(root, list(children))
 
     def finalize_graph_run(self, run):
         """Release a graph token after draining replay and destroying its graph."""

@@ -248,6 +248,11 @@ public:
     );
     void release_native_run_reservation(const void *owner);
     bool native_runs_outstanding() const;
+    bool try_reserve_graph_run(const void *owner);
+    bool graph_run_owned_by(const void *owner) const;
+    bool has_graph_runs() const;
+    bool graph_run_is_last(const void *owner) const;
+    bool seal_graph_runs(const void *owner);
 
     /**
      * Whether a live reservation other than `owner`'s holds `arena_bank`.
@@ -2522,6 +2527,8 @@ protected:
     };
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
+    std::unordered_set<const void *> graph_run_owners_;
+    bool graph_runs_sealed_{false};
     struct NativeRunClaim {
         const void *owner{nullptr};
         NativeRunIdentity identity{};

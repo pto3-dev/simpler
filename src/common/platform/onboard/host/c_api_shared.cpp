@@ -1374,7 +1374,8 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
             resources_rc = PTO_RUNTIME_ERR_INTERNAL;
         }
     }
-    if (state->runner_resources_owned) {
+    if (state->runner_resources_owned &&
+        (!state->runner->graph_run_owned_by(state) || state->runner->graph_run_is_last(state))) {
         try {
             int abandon_rc = state->runner->abandon_native_run_resources(state->descriptor.pipeline_slot);
             if (resources_rc == 0) resources_rc = abandon_rc;
@@ -1405,9 +1406,9 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
     return execution_rc;
 }
 
-int simpler_prepare_run(
+static int prepare_run_impl(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor
+    const NativeRunDescriptor *descriptor, bool graph_segment
 ) {
     if (ctx == nullptr || runtime == nullptr || config == nullptr || descriptor == nullptr)
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1485,9 +1486,11 @@ int simpler_prepare_run(
             static_cast<unsigned long long>(state->descriptor.run_epoch)
         );
         const bool allow_prepared_successor = concurrent_native_prepare_supported_impl() != 0;
-        if (!runner->try_reserve_native_run(
+        const bool shares_graph_arena = graph_segment && runner->has_graph_runs();
+        const bool reserved = graph_segment ? runner->try_reserve_graph_run(state) : runner->try_reserve_native_run(
                 state, state->descriptor.pipeline_slot, state->descriptor.arena_bank, allow_prepared_successor
-            )) {
+            );
+        if (!reserved) {
             LOG_ERROR("simpler_prepare_run: native-run admission is occupied (%s)", state->trace_attrs);
             destroy_native_run_context(state);
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -1521,7 +1524,7 @@ int simpler_prepare_run(
         const int reclaim_rc = runner->reclaim_workspace_obsolete();
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc);
 
-        if (overlaps_active_run) {
+        if (overlaps_active_run || shares_graph_arena) {
             // The probe exists to protect a *shared* arena bank, so require it
             // only when this run actually shares one. A runtime whose arena
             // resources are per-run gets its own bank from the slot lease, and
@@ -1531,7 +1534,7 @@ int simpler_prepare_run(
             // and never implemented the probe has established nothing, and the
             // default answer says so.
             const bool shares_arena_bank =
-                runner->arena_bank_shared_with_other_run(state, state->descriptor.arena_bank);
+                shares_graph_arena || runner->arena_bank_shared_with_other_run(state, state->descriptor.arena_bank);
             emit_overlap_storage_marks(state, shares_arena_bank);
             // A run whose arena is declared per-run must not be holding a bank
             // another live run holds. The declaration and the selection are made
@@ -1542,7 +1545,7 @@ int simpler_prepare_run(
             // bind rewrites the regions the executing run reads, which produces
             // a wrong result rather than a failure. Refused as incompatible, so
             // the successor prepares after its predecessor's fence.
-            if (shares_arena_bank && declares_per_run_arena()) {
+            if (!graph_segment && shares_arena_bank && declares_per_run_arena()) {
                 LOG_ERROR(
                     "simpler_prepare_run: slot %u selected arena bank %u, which a live run already holds, while this "
                     "runtime declares its arena per run; preparing at depth one after that run's fence (%s)",
@@ -1583,7 +1586,7 @@ int simpler_prepare_run(
         }
 
         state->runner_resources_owned = true;
-        rc = runner->provision_native_run_resources(state->descriptor.pipeline_slot);
+        rc = shares_graph_arena ? 0 : runner->provision_native_run_resources(state->descriptor.pipeline_slot);
         if (rc != 0) return cleanup_failed_prepare(state, rc);
 
         rc = runner->prepare_launch_shape(state->runtime, state->config);
@@ -1664,6 +1667,22 @@ int simpler_prepare_run(
 }
 
 static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join);
+
+int simpler_prepare_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    return prepare_run_impl(ctx, runtime, callable_id, args, config, descriptor, false);
+}
+
+int simpler_prepare_graph_segment(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    if (config == nullptr || descriptor == nullptr || config->diagnostics_any() ||
+        descriptor->pipeline_slot != 0 || descriptor->arena_bank != 0) return PTO_RUNTIME_ERR_INTERNAL;
+    return prepare_run_impl(ctx, runtime, callable_id, args, config, descriptor, true);
+}
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_launch_run");
@@ -1948,9 +1967,11 @@ int simpler_prepare_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
         state->prepared_execution == nullptr || !state->runner->can_accept_run())
         return PTO_RUNTIME_ERR_INTERNAL;
-    if (!state->runner->try_acquire_native_run(state, state->identity(), &state->launch_permit))
-        return PTO_RUNTIME_ERR_INTERNAL;
-    state->runner_claimed = true;
+    if (!state->runner->graph_run_owned_by(state)) {
+        if (!state->runner->try_acquire_native_run(state, state->identity(), &state->launch_permit))
+            return PTO_RUNTIME_ERR_INTERNAL;
+        state->runner_claimed = true;
+    }
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
         rc = state->runner->prepare_graph_execution(*state->prepared_execution);
@@ -1973,9 +1994,10 @@ int simpler_prepare_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
 
 int simpler_enqueue_graph_run(DeviceContextHandle ctx, RuntimeHandle runtime, void *stream) {
     auto *state = native_run_context(ctx, runtime, "simpler_enqueue_graph_run");
-    if (state == nullptr || !state->graph_prepared || !state->runner_claimed || stream == nullptr ||
+    if (state == nullptr || !state->graph_prepared || stream == nullptr ||
         state->prepared_execution == nullptr || !state->runner->can_accept_run())
         return PTO_RUNTIME_ERR_INTERNAL;
+    if (!state->runner_claimed && !state->runner->seal_graph_runs(state)) return PTO_RUNTIME_ERR_INTERNAL;
     return state->runner->enqueue_graph_execution(*state->prepared_execution, stream);
 }
 
@@ -2281,7 +2303,8 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
             resources_rc = PTO_RUNTIME_ERR_INTERNAL;
         }
     }
-    if (state->runner_resources_owned) {
+    if (state->runner_resources_owned &&
+        (!state->runner->graph_run_owned_by(state) || state->runner->graph_run_is_last(state))) {
         try {
             int abandon_rc = state->runner->abandon_native_run_resources(state->descriptor.pipeline_slot);
             if (resources_rc == 0) resources_rc = abandon_rc;

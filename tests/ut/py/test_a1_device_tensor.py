@@ -19,6 +19,17 @@ from simpler_setup import A1DeviceTensor, A1SingleLaunch, KernelCompiler
 from simpler_setup import a1_single_launch as module
 
 
+def test_packed_int64_storage_geometry():
+    arg = module._geometry((1, 16), torch.int64)
+    assert arg.dtype == 7
+    assert arg.bytes == 128
+    owner = object.__new__(A1SingleLaunch)
+    tensor = A1DeviceTensor(owner, 7, (1, 16), torch.int64, 128)
+    view = tensor.view((1, 8), offset_elements=4)
+    assert view._argument().tensor.bytes == 64
+    assert view._argument().offset == 32
+
+
 @pytest.mark.parametrize("shape", [(), (0, 1), (-1,), (True,), (0x100000000,), (65536, 65536), (1, 1, 1, 1, 1, 1)])
 def test_resident_geometry_rejects_invalid_extents(shape):
     with pytest.raises(ValueError, match="ABI"):

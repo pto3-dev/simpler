@@ -28,7 +28,7 @@ extern "C" __global__ AICORE void SingleLaunchEntry(__gm__ int64_t *args) {
     Global gb(reinterpret_cast<__gm__ Data *>(rhs->buffer.addr));
     Global gc(reinterpret_cast<__gm__ Data *>(out->buffer.addr));
     pto::TLOAD(a, ga);
-    pto::Event<pto::Op::TLOAD, pto::Op::TADD> loaded = pto::TLOAD(b, gb);
-    pto::Event<pto::Op::TADD, pto::Op::TSTORE_VEC> added = pto::TADD(c, a, b, loaded);
+    pto::Event<pto::Op::TLOAD, pto::Op::TADD, false> loaded = pto::TLOAD(b, gb);
+    pto::Event<pto::Op::TADD, pto::Op::TSTORE_VEC, false> added = pto::TADD(c, a, b, loaded);
     pto::TSTORE(gc, c, added);
 }

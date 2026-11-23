@@ -487,3 +487,38 @@ TEST(PipelineSlotGenerationFilter, CommitRechecksGenerationAfterCompatibilityPre
 }
 
 }  // namespace
+
+TEST(PipelineContract, AcceptsOnlyTheExplicitStaticRootTopology) {
+    const PipelineContract root{PTO_PIPELINE_STATIC_ROOT_ABI_VERSION, 2, 1,
+        {{PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_HOST_PER_RUN, 0},
+         {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0}}};
+    EXPECT_TRUE(is_valid_pipeline_contract(&root));
+    EXPECT_TRUE(has_serviceable_stream_topology(root));
+    EXPECT_TRUE(has_serviceable_arena_topology(root));
+    EXPECT_FALSE(is_valid_pipeline_contract(&root, SIMPLER_MODE_KERNEL));
+    EXPECT_FALSE(is_valid_tmr_kernel_pipeline_contract(&root));
+    auto legacy = root;
+    legacy.abi_version = PTO_PIPELINE_CONTRACT_ABI_VERSION;
+    EXPECT_FALSE(has_serviceable_stream_topology(legacy));
+}
+
+TEST(PipelineContract, RejectsMalformedStaticRootResourceDeclarations) {
+    const PipelineContract root{PTO_PIPELINE_STATIC_ROOT_ABI_VERSION, 2, 1,
+        {{PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_HOST_PER_RUN, 0},
+         {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0}}};
+    auto bad = root;
+    bad.pipeline_depth = 2;
+    EXPECT_FALSE(is_valid_pipeline_contract(&bad));
+    bad = root;
+    bad.resource_count = 3;
+    EXPECT_FALSE(is_valid_pipeline_contract(&bad));
+    bad = root;
+    bad.resources[1] = bad.resources[0];
+    EXPECT_FALSE(is_valid_pipeline_contract(&bad));
+    bad = root;
+    bad.resources[1].resource_class = PTO_PIPELINE_DEVICE_SCRATCH;
+    EXPECT_FALSE(is_valid_pipeline_contract(&bad));
+    bad = root;
+    bad.resources[0].bytes_per_copy = 128;
+    EXPECT_FALSE(is_valid_pipeline_contract(&bad));
+}

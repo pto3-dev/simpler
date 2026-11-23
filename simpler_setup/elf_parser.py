@@ -26,12 +26,64 @@ PR #830 / issue #831 record — CANN 507018 watchdog timeouts and
 silently-wrong partial output from BL instructions left with imm26=0.
 """
 
+import hashlib
 import logging
 import struct
 from pathlib import Path
 from typing import Union
 
 logger = logging.getLogger(__name__)
+
+
+def allocated_section_fingerprints(data: bytes) -> dict[str, str]:
+    """Fingerprint allocated ELF64 code, constants and zero-initialized storage.
+
+    Debug sections and file offsets are deliberately excluded. Section type,
+    allocation flags, size and alignment are included, including NOBITS sizes.
+    This compares native whole-ELF builds without discarding numerical data.
+    """
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("Expected a complete little-endian ELF64 object")
+    offset = struct.unpack_from("<Q", data, 40)[0]
+    stride, count, names_index = struct.unpack_from("<HHH", data, 58)
+    if (
+        stride < 64
+        or count == 0
+        or names_index >= count
+        or offset + stride * count > len(data)
+    ):
+        raise ValueError("ELF64 section header table is invalid or truncated")
+    headers = [
+        struct.unpack_from("<IIQQQQIIQQ", data, offset + i * stride)
+        for i in range(count)
+    ]
+    names_header = headers[names_index]
+    names_offset, names_size = names_header[4:6]
+    if names_header[1] != 3 or names_offset + names_size > len(data):
+        raise ValueError("ELF64 section name table is invalid or truncated")
+    names = data[names_offset : names_offset + names_size]
+    result = {}
+    for header in headers:
+        name_offset, kind, flags, _, payload_offset, size, _, _, alignment, _ = header
+        if not flags & 2 or not size:
+            continue
+        if name_offset >= len(names) or b"\0" not in names[name_offset:]:
+            raise ValueError("Allocated ELF64 section has an invalid name")
+        name = names[name_offset : names.index(b"\0", name_offset)].decode("utf-8")
+        if not name or name in result:
+            raise ValueError(
+                f"Allocated ELF64 section name is empty or duplicated: {name!r}"
+            )
+        payload = b""
+        if kind != 8:  # NOBITS occupies device memory, but has no file payload.
+            if payload_offset + size > len(data):
+                raise ValueError(f"Allocated ELF64 section is truncated: {name}")
+            payload = data[payload_offset : payload_offset + size]
+        metadata = struct.pack("<IQQQ", kind, flags, size, alignment)
+        result[name] = hashlib.sha256(metadata + payload).hexdigest()
+    if not result:
+        raise ValueError("ELF64 object has no nonempty allocated sections")
+    return result
 
 
 # ELF Magic Numbers
@@ -97,7 +149,12 @@ def extract_text_section(obj_input: Union[str, Path, bytes]) -> bytes:
     if magic32 == MH_MAGIC_64:
         return _extract_text_macho64(obj_data, source_name)
 
-    if obj_data[0] == ELFMAG0 and obj_data[1] == ELFMAG1 and obj_data[2] == ELFMAG2 and obj_data[3] == ELFMAG3:
+    if (
+        obj_data[0] == ELFMAG0
+        and obj_data[1] == ELFMAG1
+        and obj_data[2] == ELFMAG2
+        and obj_data[3] == ELFMAG3
+    ):
         return _extract_text_elf64(obj_data, source_name)
 
     raise ValueError(f"Not a valid ELF or Mach-O file: {source_name}")
@@ -121,16 +178,26 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
     if e_shnum == 0:
         raise ValueError(f"Invalid ELF: section header count is zero in {source_name}")
     if e_shstrndx >= e_shnum:
-        raise ValueError(f"Invalid ELF: e_shstrndx ({e_shstrndx}) >= e_shnum ({e_shnum}) in {source_name}")
+        raise ValueError(
+            f"Invalid ELF: e_shstrndx ({e_shstrndx}) >= e_shnum ({e_shnum}) in {source_name}"
+        )
     if e_shoff > len(elf_data) - e_shnum * _SHDR_SIZE:
-        raise ValueError(f"Invalid ELF: section header table is out of bounds in {source_name}")
+        raise ValueError(
+            f"Invalid ELF: section header table is out of bounds in {source_name}"
+        )
 
     # Get string table section header
     shstr_offset = e_shoff + e_shstrndx * _SHDR_SIZE
-    shstr_sh_offset = struct.unpack("<Q", elf_data[shstr_offset + 24 : shstr_offset + 32])[0]
-    shstr_sh_size = struct.unpack("<Q", elf_data[shstr_offset + 32 : shstr_offset + 40])[0]
+    shstr_sh_offset = struct.unpack(
+        "<Q", elf_data[shstr_offset + 24 : shstr_offset + 32]
+    )[0]
+    shstr_sh_size = struct.unpack(
+        "<Q", elf_data[shstr_offset + 32 : shstr_offset + 40]
+    )[0]
     if shstr_sh_size > len(elf_data) or shstr_sh_offset > len(elf_data) - shstr_sh_size:
-        raise ValueError(f"Invalid ELF: section string table is out of bounds in {source_name}")
+        raise ValueError(
+            f"Invalid ELF: section string table is out of bounds in {source_name}"
+        )
     strtab = elf_data[shstr_sh_offset : shstr_sh_offset + shstr_sh_size]
 
     # First pass: walk every section header, find .text, and collect any
@@ -146,20 +213,32 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
     for i in range(e_shnum):
         section_offset = e_shoff + i * _SHDR_SIZE
         sh_name = struct.unpack("<I", elf_data[section_offset : section_offset + 4])[0]
-        sh_type = struct.unpack("<I", elf_data[section_offset + 4 : section_offset + 8])[0]
-        sh_offset = struct.unpack("<Q", elf_data[section_offset + 24 : section_offset + 32])[0]
-        sh_size = struct.unpack("<Q", elf_data[section_offset + 32 : section_offset + 40])[0]
+        sh_type = struct.unpack(
+            "<I", elf_data[section_offset + 4 : section_offset + 8]
+        )[0]
+        sh_offset = struct.unpack(
+            "<Q", elf_data[section_offset + 24 : section_offset + 32]
+        )[0]
+        sh_size = struct.unpack(
+            "<Q", elf_data[section_offset + 32 : section_offset + 40]
+        )[0]
         if sh_name >= len(strtab):
-            raise ValueError(f"Invalid ELF: section {i} name offset {sh_name} is out of strtab bounds in {source_name}")
+            raise ValueError(
+                f"Invalid ELF: section {i} name offset {sh_name} is out of strtab bounds in {source_name}"
+            )
         section_name = _extract_cstring(strtab, sh_name)
 
         if sh_type == _SHT_PROGBITS and section_name == ".text":
             if sh_size > len(elf_data) or sh_offset > len(elf_data) - sh_size:
-                raise ValueError(f"Invalid ELF: .text section data is out of bounds in {source_name}")
+                raise ValueError(
+                    f"Invalid ELF: .text section data is out of bounds in {source_name}"
+                )
             text_data = elf_data[sh_offset : sh_offset + sh_size]
             text_size = sh_size
             text_index = i
-            text_addr = struct.unpack("<Q", elf_data[section_offset + 16 : section_offset + 24])[0]
+            text_addr = struct.unpack(
+                "<Q", elf_data[section_offset + 16 : section_offset + 24]
+            )[0]
         elif sh_type == _SHT_PROGBITS and section_name.startswith(".text."):
             # `.text._Z*` group sections hold out-of-line template instantiations
             # (and similar inline-but-not-inlined emissions). `.text.startup`
@@ -174,7 +253,9 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
     if text_data is None:
         raise ValueError(f".text section not found in: {source_name}")
 
-    _check_entry_is_first(elf_data, source_name, e_shoff, e_shnum, text_index, text_addr)
+    _check_entry_is_first(
+        elf_data, source_name, e_shoff, e_shnum, text_index, text_addr
+    )
 
     logger.debug(f"Loaded .text section from {source_name} (size: {text_size} bytes)")
     return text_data
@@ -199,12 +280,25 @@ def _check_entry_is_first(
     """
     for i in range(e_shnum):
         section_offset = e_shoff + i * _SHDR_SIZE
-        if struct.unpack("<I", elf_data[section_offset + 4 : section_offset + 8])[0] != _SHT_SYMTAB:
+        if (
+            struct.unpack("<I", elf_data[section_offset + 4 : section_offset + 8])[0]
+            != _SHT_SYMTAB
+        ):
             continue
-        sym_offset = struct.unpack("<Q", elf_data[section_offset + 24 : section_offset + 32])[0]
-        sym_size = struct.unpack("<Q", elf_data[section_offset + 32 : section_offset + 40])[0]
-        link = struct.unpack("<I", elf_data[section_offset + 40 : section_offset + 44])[0]
-        if link >= e_shnum or sym_size > len(elf_data) or sym_offset > len(elf_data) - sym_size:
+        sym_offset = struct.unpack(
+            "<Q", elf_data[section_offset + 24 : section_offset + 32]
+        )[0]
+        sym_size = struct.unpack(
+            "<Q", elf_data[section_offset + 32 : section_offset + 40]
+        )[0]
+        link = struct.unpack("<I", elf_data[section_offset + 40 : section_offset + 44])[
+            0
+        ]
+        if (
+            link >= e_shnum
+            or sym_size > len(elf_data)
+            or sym_offset > len(elf_data) - sym_size
+        ):
             continue
 
         str_header = e_shoff + link * _SHDR_SIZE
@@ -217,7 +311,10 @@ def _check_entry_is_first(
         for s in range(sym_size // _SYM_SIZE):
             entry = sym_offset + s * _SYM_SIZE
             st_name = struct.unpack("<I", elf_data[entry : entry + 4])[0]
-            if st_name >= len(symstr) or _extract_cstring(symstr, st_name) != _ENTRY_SYMBOL:
+            if (
+                st_name >= len(symstr)
+                or _extract_cstring(symstr, st_name) != _ENTRY_SYMBOL
+            ):
                 continue
             st_shndx = struct.unpack("<H", elf_data[entry + 6 : entry + 8])[0]
             st_value = struct.unpack("<Q", elf_data[entry + 8 : entry + 16])[0]
@@ -251,7 +348,9 @@ def _raise_unresolved_text_error(
     """
     detail_lines = []
     if out_of_line:
-        detail_lines.append("Out-of-line code sections (likely template instantiations):")
+        detail_lines.append(
+            "Out-of-line code sections (likely template instantiations):"
+        )
         for name, size in out_of_line:
             detail_lines.append(f"  {name}  ({size} bytes)")
     if text_relocs:
@@ -305,12 +404,18 @@ def _extract_text_macho64(data: bytes, source_name: str) -> bytes:
             sect_base = offset + 72
             for s in range(nsects):
                 sect_off = sect_base + s * 80
-                sectname = data[sect_off : sect_off + 16].split(b"\x00")[0].decode("ascii")
+                sectname = (
+                    data[sect_off : sect_off + 16].split(b"\x00")[0].decode("ascii")
+                )
                 if sectname == "__text":
                     s_size = struct.unpack("<Q", data[sect_off + 40 : sect_off + 48])[0]
-                    s_offset = struct.unpack("<I", data[sect_off + 48 : sect_off + 52])[0]
+                    s_offset = struct.unpack("<I", data[sect_off + 48 : sect_off + 52])[
+                        0
+                    ]
                     text_data = data[s_offset : s_offset + s_size]
-                    logger.debug(f"Loaded __text section from {source_name} (size: {s_size} bytes)")
+                    logger.debug(
+                        f"Loaded __text section from {source_name} (size: {s_size} bytes)"
+                    )
                     return text_data
 
         offset += cmdsize

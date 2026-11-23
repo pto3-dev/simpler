@@ -4495,6 +4495,8 @@ bool DeviceRunnerBase::try_reserve_native_run(
     }
     std::lock_guard<std::mutex> lk(native_run_mu_);
 
+    if (!graph_run_owners_.empty()) return false;
+
     size_t occupied = 0;
     bool every_existing_admits_successor = true;
     for (const NativeRunReservation &reservation : native_run_reservations_) {
@@ -4555,6 +4557,10 @@ size_t DeviceRunnerBase::snapshot_native_run_reservations(NativeRunReservationRo
 void DeviceRunnerBase::release_native_run_reservation(const void *owner) {
     if (owner == nullptr) return;
     std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (graph_run_owners_.erase(owner) != 0) {
+        if (graph_run_owners_.empty()) graph_runs_sealed_ = false;
+        return;
+    }
     for (NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == owner) {
             reservation = NativeRunReservation{};
@@ -4565,8 +4571,41 @@ void DeviceRunnerBase::release_native_run_reservation(const void *owner) {
 
 bool DeviceRunnerBase::native_runs_outstanding() const {
     std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (!graph_run_owners_.empty()) return true;
     for (const NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner != nullptr) return true;
     }
     return false;
+}
+
+bool DeviceRunnerBase::try_reserve_graph_run(const void *owner) {
+    if (owner == nullptr) return false;
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (graph_runs_sealed_ || active_native_run_count_ != 0) return false;
+    for (const auto &reservation : native_run_reservations_) {
+        if (reservation.owner != nullptr) return false;
+    }
+    return graph_run_owners_.insert(owner).second;
+}
+
+bool DeviceRunnerBase::graph_run_owned_by(const void *owner) const {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    return graph_run_owners_.count(owner) != 0;
+}
+
+bool DeviceRunnerBase::has_graph_runs() const {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    return !graph_run_owners_.empty();
+}
+
+bool DeviceRunnerBase::graph_run_is_last(const void *owner) const {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    return graph_run_owners_.size() == 1 && graph_run_owners_.count(owner) != 0;
+}
+
+bool DeviceRunnerBase::seal_graph_runs(const void *owner) {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    if (graph_run_owners_.count(owner) == 0) return false;
+    graph_runs_sealed_ = true;
+    return true;
 }

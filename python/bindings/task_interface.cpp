@@ -20,6 +20,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -3544,6 +3545,15 @@ NB_MODULE(_task_interface, m) {
                    ", total_bytes=" + std::to_string(self.total_bytes) + ")";
         });
 
+    nb::class_<SimplerRecordedGraphTask>(m, "RecordedGraphTask")
+        .def_ro("argument_slots", &SimplerRecordedGraphTask::argument_slots)
+        .def_ro("function_id", &SimplerRecordedGraphTask::function_id)
+        .def_ro("block_count", &SimplerRecordedGraphTask::block_count)
+        .def_ro("fanout_begin", &SimplerRecordedGraphTask::fanout_begin)
+        .def_ro("fanout_count", &SimplerRecordedGraphTask::fanout_count)
+        .def_ro("wait_count", &SimplerRecordedGraphTask::wait_count)
+        .def_ro("early_resolve", &SimplerRecordedGraphTask::early_resolve);
+
     nb::class_<ChipWorkerNativeRun>(m, "_ChipWorkerNativeRun")
         .def_ro("slot_id", &ChipWorkerNativeRun::slot_id)
         .def_ro("generation", &ChipWorkerNativeRun::generation)
@@ -3791,6 +3801,40 @@ NB_MODULE(_task_interface, m) {
             nb::call_guard<nb::gil_scoped_release>(),
             "Enqueue a pinned callable and join its device streams into the caller's stream."
         )
+        .def(
+            "_prepare_chip_swimlane", &ChipWorker::prepare_chip_swimlane, nb::arg("run"), nb::arg("config"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Allocate A1 per-core diagnostics before first enqueue; retained by the prepared root."
+        )
+        .def("_static_graph_binding", &ChipWorker::static_graph_binding, nb::arg("run"),
+             nb::call_guard<nb::gil_scoped_release>(), "Borrow stable static-root argument slots before composition.")
+        .def("_recorded_graph_plan", &ChipWorker::recorded_graph_plan, nb::arg("run"),
+             nb::call_guard<nb::gil_scoped_release>(), "Snapshot the immutable dependency plan of a prepared artifact.")
+        .def("_prepare_dependency_graph", [](ChipWorker &self, const ChipWorkerNativeRun &run,
+                 nb::bytes root, const std::vector<int32_t> &functions, nb::bytes dispatcher, nb::bytes inner) {
+                 const std::string root_copy(root.c_str(), root.size());
+                 const std::string dispatcher_copy(dispatcher.c_str(), dispatcher.size());
+                 const std::string inner_copy(inner.c_str(), inner.size());
+                 nb::gil_scoped_release release;
+                 return self.prepare_dependency_graph(run, root_copy, functions, dispatcher_copy, inner_copy);
+             }, nb::arg("run"), nb::arg("root"), nb::arg("functions"), nb::arg("dispatcher"), nb::arg("inner"),
+             "Prepare an owned AICPU mailbox execution from the recorded artifact dependency plan.")
+        .def("_prepare_dependency_graph_group", [](ChipWorker &self, const ChipWorkerNativeRun &root,
+                 const std::vector<ChipWorkerNativeRun> &children, const std::vector<std::vector<int32_t>> &functions,
+                 const std::vector<std::vector<uint32_t>> &cases, uint32_t function_count,
+                 nb::bytes dispatcher, nb::bytes inner, const std::vector<uint32_t> &logical_task_kinds) {
+                 const std::string dispatcher_copy(dispatcher.c_str(), dispatcher.size());
+                 const std::string inner_copy(inner.c_str(), inner.size());
+                 nb::gil_scoped_release release;
+                 return self.prepare_dependency_graph_group(root, children, functions, cases, function_count,
+                                                             dispatcher_copy, inner_copy, logical_task_kinds);
+             }, nb::arg("root"), nb::arg("children"), nb::arg("functions"), nb::arg("cases"),
+             nb::arg("function_count"), nb::arg("dispatcher"), nb::arg("inner"),
+             nb::arg("logical_task_kinds") = std::vector<uint32_t>{},
+             "Join serial artifact plans under one owned device dependency root, retaining every child.")
+        .def("_pin_static_graph_children", &ChipWorker::pin_static_graph_children, nb::arg("root"),
+             nb::arg("children"), nb::call_guard<nb::gil_scoped_release>(),
+             "Retain older child bindings until this static graph root is finalized.")
         .def(
             "_poll_native_run", &ChipWorker::poll_native_run, nb::arg("run"),
             "Return whether a launched native run has reached its completion fence."

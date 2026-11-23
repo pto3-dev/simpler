@@ -167,7 +167,7 @@ struct alignas(64) ChipTensorMapEntry {
      * non-contiguous producers pay one extra line 2 read.
      */
     void copy_from_tensor(const simpler::hbg::Tensor &tensor) {
-        memcpy(this, &tensor, 64);
+        memcpy(static_cast<void *>(this), &tensor, 64);
         if (tensor.is_contiguous && tensor.start_offset == 0) {
             uint64_t numel = 1;
             for (uint32_t i = 0; i < tensor.ndims; i++)
@@ -463,6 +463,9 @@ struct ChipTensorMap {
      * CHIP_TENSORMAP_POOL_SIZE).
      */
     bool init_default(int32_t new_max_tasks);
+
+    // Grow outside lookup callbacks; existing producer relationships survive.
+    bool reserve(int32_t additional_entries, int32_t required_tasks);
 
     /**
      * Lookup producer for a tensor region
