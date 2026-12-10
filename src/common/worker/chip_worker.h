@@ -277,6 +277,8 @@ public:
     void close_chip_run_lane();
     ChipWorkerNativeRun
     prepare_graph_run(int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config);
+    void bind_peer_graph_input(const ChipWorkerNativeRun &run, uint64_t window, uint64_t received,
+                               uint64_t bytes, uint32_t source_arg, uint32_t timeout_ms);
     void enqueue_graph_run(const ChipWorkerNativeRun &run, uint64_t stream);
     std::pair<uint64_t, uint32_t> static_graph_binding(const ChipWorkerNativeRun &run);
     std::pair<uint64_t, uint64_t> prepare_chip_swimlane(const ChipWorkerNativeRun &run, const CallConfig &config);

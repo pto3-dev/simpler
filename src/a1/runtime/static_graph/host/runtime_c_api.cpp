@@ -32,6 +32,7 @@
 #include "runtime_c_api.h"
 #include "task_args.h"
 #include "native_tensor_adapter.h"
+#include "peer_window.h"
 #include "../../host_build_graph/runtime/dependency_plan_adapter.h"
 #include "../../host_build_graph/runtime/dependency_plan_group.h"
 #include "../../host_build_graph/runtime/dependency_mailbox.h"
@@ -66,7 +67,17 @@ struct Callable {
     }
 };
 
+struct GraphInputSpan {
+    uint64_t address = 0;
+    size_t bytes = 0;
+    DataType dtype{};
+};
+
 struct PreparedLaunch {
+    std::vector<GraphInputSpan> inputs;
+    A1PeerWindow *exchange = nullptr;
+    GraphInputSpan send, receive;
+    uint32_t exchange_timeout = 0;
     int32_t function_id = -1;
     void *kernel = nullptr;
     void *descriptors = nullptr;
@@ -85,6 +96,12 @@ struct HostCopyback {
 struct DependencyExecution;
 struct DependencyDispatchSession;
 
+struct TemporarySlab {
+    void *address;
+    size_t used;
+    size_t capacity;
+};
+
 struct Run {
     Context *owner = nullptr;
     Callable *callable = nullptr;
@@ -98,12 +115,14 @@ struct Run {
     bool captured = false;
     bool launched = false;
     uint32_t parents = 0;
+    bool has_peer_exchange = false;
     std::vector<Run *> children;
     std::vector<PreparedLaunch> launches;
     std::unique_ptr<DependencyExecution> dependency;
     DependencyPlanAdapter dependency_builder;
     RecordedDependencyPlan dependency_plan;
     std::vector<void *> temporaries;
+    std::vector<TemporarySlab> temporary_slabs;
     std::vector<HostCopyback> copybacks;
     bool copied_back = false;
     NativeRunDescriptor descriptor{};
@@ -216,12 +235,15 @@ void PrepareArtifact(Context &ctx, Run &run, const ChipStorageTaskArgs &args);
 void FreePrepared(Run &run) {
     if (run.dependency) { run.dependency->Close(); run.dependency.reset(); }
     for (auto &launch : run.launches) {
+        if (launch.exchange) { a1_peer_window_unpin(launch.exchange); launch.exchange = nullptr; }
         if (launch.slots) Check(aclrtFree(launch.slots), "free artifact slots");
         if (launch.descriptors) Check(aclrtFree(launch.descriptors), "free artifact descriptors");
     }
     run.launches.clear();
     for (auto *buffer : run.temporaries) Check(aclrtFree(buffer), "free artifact intermediate");
     run.temporaries.clear();
+    for (auto &slab : run.temporary_slabs) Check(aclrtFree(slab.address), "free graph temporary slab");
+    run.temporary_slabs.clear();
     if (run.completion) {
         Check(aclrtDestroyEvent(run.completion), "destroy completion event");
         run.completion = nullptr;
@@ -386,7 +408,17 @@ void Enqueue(Context &ctx, Run &run, aclrtStream stream) {
         Check(aclrtRecordEvent(execution.finish, execution.dispatch->stream), "record dependency completion");
         Check(aclrtStreamWaitEvent(stream, execution.finish), "join dependency dispatcher");
     } else if (run.callable->library) {
-        for (const auto &launch : run.launches) launch_one(launch.kernel, launch.slots, launch.blocks);
+        for (const auto &launch : run.launches) {
+            if (launch.exchange) {
+                run.last_stream = stream;
+                run.launched = true;
+                Check(a1_peer_window_exchange_tensor(launch.exchange,
+                          reinterpret_cast<const void *>(launch.send.address),
+                          reinterpret_cast<void *>(launch.receive.address), launch.receive.bytes,
+                          stream, launch.exchange_timeout), "enqueue staged peer input");
+            }
+            launch_one(launch.kernel, launch.slots, launch.blocks);
+        }
     } else {
         launch_one(run.callable->kernel, run.slots, 8);
     }
@@ -573,6 +605,40 @@ extern "C" int simpler_static_graph_binding(DeviceContextHandle handle, RuntimeH
         auto &run = GetRun(ctx, storage); Require(run.graph && slots && cores);
         Require(!run.callable->library, PTO_RUNTIME_ERR_UNSUPPORTED);
         *slots = reinterpret_cast<uint64_t>(run.slots); *cores = 8;
+    });
+}
+
+extern "C" int simpler_bind_peer_graph_input(DeviceContextHandle handle, RuntimeHandle storage,
+    uint64_t window, uint64_t received, uint64_t bytes, uint32_t source_arg, uint32_t timeout_ms) {
+    return Invoke([&] {
+        auto &ctx = Get(handle);
+        std::lock_guard lock(ctx.mutex);
+        ValidateContext(ctx);
+        auto &run = GetRun(ctx, storage);
+        Require(window && received && bytes && timeout_ms);
+        Require(run.graph && run.callable->library && !run.launched && !run.parents &&
+                run.children.empty() && !run.dependency, PTO_RUNTIME_ERR_INVALID_STATE);
+        PreparedLaunch *consumer = nullptr;
+        GraphInputSpan dst{};
+        for (auto &launch : run.launches) {
+            for (const auto &input : launch.inputs) {
+                if (input.address != received) continue;
+                Require(!consumer && input.bytes == bytes && !launch.exchange);
+                consumer = &launch;
+                dst = input;
+            }
+        }
+        Require(consumer && source_arg < consumer->inputs.size());
+        const auto src = consumer->inputs[source_arg];
+        Require(src.address && src.bytes == bytes && src.dtype == dst.dtype &&
+                (src.address + bytes <= received || received + bytes <= src.address));
+        auto *peer = reinterpret_cast<A1PeerWindow *>(window);
+        Check(a1_peer_window_pin(peer, bytes), "pin staged peer window");
+        consumer->send = src;
+        consumer->receive = dst;
+        consumer->exchange_timeout = timeout_ms;
+        consumer->exchange = peer;
+        run.has_peer_exchange = true;
     });
 }
 

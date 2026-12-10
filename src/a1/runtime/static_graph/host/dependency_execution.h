@@ -164,7 +164,7 @@ std::unique_ptr<DependencyExecution> PrepareDependencyExecution(
     const int32_t *functions, uint32_t function_count,
     const void *dispatcher, uint64_t dispatcher_bytes, const void *inner, uint64_t inner_bytes
 ) {
-    Require(run.graph && !run.launched && !run.dependency, PTO_RUNTIME_ERR_INVALID_STATE);
+    Require(run.graph && !run.launched && !run.dependency && !run.has_peer_exchange, PTO_RUNTIME_ERR_INVALID_STATE);
     Require(run.callable->library && root_image && root_bytes >= 64 && root_bytes <= UINT32_MAX &&
             std::memcmp(root_image, "\177ELF", 4) == 0 && functions && function_count &&
             function_count <= kDependencyMailboxMaxTasks &&
@@ -201,7 +201,7 @@ std::unique_ptr<DependencyExecution> PrepareDependencyGroup(
     const void *inner, uint64_t inner_bytes, std::vector<Run *> &children,
     const uint32_t *logical_task_kinds = nullptr
 ) {
-    Require(root.graph && !root.launched && !root.dependency && root.children.empty(),
+    Require(root.graph && !root.launched && !root.dependency && !root.has_peer_exchange && root.children.empty(),
             PTO_RUNTIME_ERR_INVALID_STATE);
     Require(!root.callable->library && root.callable->kernel && fragments && fragment_count &&
             fragment_count <= kDependencyMailboxMaxTasks && function_count &&
@@ -220,7 +220,7 @@ std::unique_ptr<DependencyExecution> PrepareDependencyGroup(
         Require(!fragment.reserved && fragment.functions && fragment.root_cases && fragment.function_count &&
                 fragment.function_count <= kDependencyMailboxMaxTasks);
         auto &child = GetRun(ctx, fragment.runtime);
-        Require(child.graph && !child.launched && !child.dependency && child.children.empty() &&
+        Require(child.graph && !child.launched && !child.dependency && !child.has_peer_exchange && child.children.empty() &&
                 child.callable->library && child.descriptor.run_epoch < root.descriptor.run_epoch &&
                 child.parents < UINT32_MAX && seen.insert(&child).second, PTO_RUNTIME_ERR_INVALID_STATE);
         const auto &plan = child.dependency_plan;

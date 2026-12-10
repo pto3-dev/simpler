@@ -1243,6 +1243,18 @@ std::pair<uint64_t, uint32_t> ChipWorker::static_graph_binding(const ChipWorkerN
     return {slots, cores};
 }
 
+void ChipWorker::bind_peer_graph_input(const ChipWorkerNativeRun &run, uint64_t window, uint64_t received,
+                                      uint64_t bytes, uint32_t source_arg, uint32_t timeout_ms) {
+    validate_execution_context();
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    auto *storage = graph_run_storage_locked(run);
+    auto fn = reinterpret_cast<decltype(&simpler_bind_peer_graph_input)>(
+        dlsym(lib_handle_, "simpler_bind_peer_graph_input"));
+    if (!fn) throw UnsupportedRuntimeOperation("runtime does not support staged graph inputs");
+    const int rc = fn(device_ctx_, storage, window, received, bytes, source_arg, timeout_ms);
+    if (rc) throw std::runtime_error("bind_peer_graph_input failed with code " + std::to_string(rc));
+}
+
 std::pair<std::vector<SimplerRecordedGraphTask>, std::vector<uint32_t>>
 ChipWorker::recorded_graph_plan(const ChipWorkerNativeRun &run) {
     validate_execution_context();

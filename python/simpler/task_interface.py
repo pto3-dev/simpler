@@ -2015,6 +2015,17 @@ class ChipWorker:
         """Borrow the argument-slot address and core count for a prepared A1 root."""
         return self._impl._static_graph_binding(run)
 
+    def bind_peer_graph_input(self, run, window, received, source_arg, timeout_ms=10000):
+        """Exchange one leaf input on the capture stream immediately before its unique consumer.
+
+        Keep the window, receiving tensor and run alive until replay is drained. The receive
+        tensor must identify one read-only leaf operand, with a disjoint, equally sized source.
+        """
+        if not received.is_contiguous() or received.device.type != "npu":
+            raise ValueError("Expected a contiguous NPU receive tensor")
+        self._impl._bind_peer_graph_input(run, window.handle.value, received.data_ptr(),
+                                          received.numel() * received.element_size(), source_arg, timeout_ms)
+
     def recorded_graph_plan(self, run) -> tuple[list[_ti_module.RecordedGraphTask], list[int]]:
         """Copy recorded task metadata and CSR fanout edges from a prepared artifact.
 

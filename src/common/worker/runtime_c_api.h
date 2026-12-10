@@ -996,6 +996,10 @@ typedef struct SimplerRecordedGraphPlan {
  * capacities, then provide caller-owned arrays. Preparation fixes the plan;
  * this call allocates no device memory and never enqueues or waits for work.
  */
+int simpler_bind_peer_graph_input(DeviceContextHandle ctx, RuntimeHandle runtime,
+                                  uint64_t window, uint64_t received, uint64_t bytes,
+                                  uint32_t source_arg, uint32_t timeout_ms);
+
 int simpler_recorded_graph_plan(DeviceContextHandle ctx, RuntimeHandle runtime,
                                 SimplerRecordedGraphPlan *plan);
 

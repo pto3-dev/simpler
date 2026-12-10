@@ -9,6 +9,7 @@ endif()
 include("${RUNTIME_ROOT}/cmake/host_log_sources.cmake")
 add_library(host_runtime SHARED
     "${CMAKE_CURRENT_SOURCE_DIR}/../../static_graph/host/runtime_c_api.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../static_graph/host/peer_window.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../static_graph/host/unsupported.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../static_graph/host/native_tensor_adapter.cpp"
     "${RUNTIME_ROOT}/src/common/aicpu_loader/host/load_aicpu_op.cpp"

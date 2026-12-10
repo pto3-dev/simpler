@@ -7,7 +7,7 @@ if(NOT ASCEND_HOME_PATH)
     message(FATAL_ERROR "Pass -DASCEND_HOME_PATH=<CANN toolkit>")
 endif()
 include("${RUNTIME_ROOT}/cmake/host_log_sources.cmake")
-add_library(host_runtime SHARED runtime_c_api.cpp unsupported.cpp native_tensor_adapter.cpp
+add_library(host_runtime SHARED runtime_c_api.cpp peer_window.cpp unsupported.cpp native_tensor_adapter.cpp
     "${RUNTIME_ROOT}/src/common/aicpu_loader/host/load_aicpu_op.cpp"
     ${SIMPLER_HOST_LOG_SOURCES}
     "${RUNTIME_ROOT}/src/common/host_build_graph/host/tensormap.cpp"

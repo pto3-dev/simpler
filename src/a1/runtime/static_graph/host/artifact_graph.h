@@ -64,17 +64,30 @@ simpler::hbg::Tensor Adopt(const ChipTensor &source) {
     return result;
 }
 
+// A vLLM graph may reveal its input addresses during capture. Prepare these
+// small immutable descriptors on the worker's separate stream and wait for
+// that stream before returning. No metadata upload enters the replay graph.
+void PublishOnWorkerStream(aclrtStream stream, void *destination, const void *source,
+                           size_t bytes, const char *operation) {
+    void *buffer = nullptr;
+    Check(aclrtMallocHost(&buffer, bytes), "allocate pinned graph binding");
+    std::unique_ptr<void, decltype(&aclrtFreeHost)> pinned(buffer, &aclrtFreeHost);
+    std::memcpy(pinned.get(), source, bytes);
+    Check(aclrtMemcpyAsync(destination, bytes, pinned.get(), bytes, ACL_MEMCPY_HOST_TO_DEVICE, stream),
+          operation);
+    Check(aclrtSynchronizeStream(stream), "complete graph binding upload");
+}
+
 // Every descriptor is converted by field; HBG and native A1/TMR tensors have
 // different layouts despite both occupying 128 bytes.
-void PublishLaunch(PreparedLaunch &launch, const std::vector<ChipTensor> &boundary,
+void PublishLaunch(aclrtStream stream, PreparedLaunch &launch, const std::vector<ChipTensor> &boundary,
                    const std::vector<uint64_t> &scalars) {
     const auto tensors = EncodeNativeDescriptors(boundary);
     const size_t bytes = tensors.size();
     if (bytes) {
         Check(aclrtMalloc(&launch.descriptors, bytes, ACL_MEM_MALLOC_NORMAL_ONLY), "allocate leaf descriptors");
         launch.descriptor_bytes = bytes;
-        Check(aclrtMemcpy(launch.descriptors, bytes, tensors.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE),
-              "publish leaf descriptors");
+        PublishOnWorkerStream(stream, launch.descriptors, tensors.data(), bytes, "publish leaf descriptors");
     }
     std::vector<uint64_t> slots;
     for (size_t i = 0; i < boundary.size(); ++i)
@@ -83,8 +96,38 @@ void PublishLaunch(PreparedLaunch &launch, const std::vector<ChipTensor> &bounda
     Require(!slots.empty());
     launch.slot_bytes = slots.size() * sizeof(uint64_t);
     Check(aclrtMalloc(&launch.slots, launch.slot_bytes, ACL_MEM_MALLOC_NORMAL_ONLY), "allocate leaf slots");
-    Check(aclrtMemcpy(launch.slots, launch.slot_bytes, slots.data(), launch.slot_bytes, ACL_MEMCPY_HOST_TO_DEVICE),
-          "publish leaf slots");
+    PublishOnWorkerStream(stream, launch.slots, slots.data(), launch.slot_bytes, "publish leaf slots");
+}
+
+// Each prepared run owns its storage until its captured launches are released.
+void *AllocateArtifactTemporary(Run &run, size_t bytes) {
+    constexpr size_t kPage = size_t{2} << 20;
+    constexpr size_t kAlignment = 512;
+    if (!run.graph || bytes < 256 * 1024) {
+        void *value = nullptr;
+        Check(aclrtMalloc(&value, bytes, ACL_MEM_MALLOC_NORMAL_ONLY), "allocate intermediate");
+        try { run.temporaries.push_back(value); }
+        catch (...) { aclrtFree(value); throw; }
+        return value;
+    }
+    Require(bytes <= SIZE_MAX - (kPage - 1));
+    const size_t extent = (bytes + kAlignment - 1) & ~(kAlignment - 1);
+    auto *best = static_cast<TemporarySlab *>(nullptr);
+    for (auto &slab : run.temporary_slabs) {
+        const size_t remaining = slab.capacity - slab.used;
+        if (remaining >= extent && (!best || remaining < best->capacity - best->used)) best = &slab;
+    }
+    if (!best) {
+        const size_t capacity = (bytes + kPage - 1) & ~(kPage - 1);
+        void *address = nullptr;
+        Check(aclrtMalloc(&address, capacity, ACL_MEM_MALLOC_HUGE_ONLY), "allocate huge graph temporary slab");
+        try { run.temporary_slabs.push_back({address, 0, capacity}); }
+        catch (...) { aclrtFree(address); throw; }
+        best = &run.temporary_slabs.back();
+    }
+    auto *value = static_cast<uint8_t *>(best->address) + best->used;
+    best->used += extent;
+    return value;
 }
 
 TaskOutputTensors Materialize(RecordingContext &recording, const CoreTaskArgs &args,
@@ -97,10 +140,7 @@ TaskOutputTensors Materialize(RecordingContext &recording, const CoreTaskArgs &a
             const auto &info = args.tensor(i).create_info();
             const size_t bytes = info.buffer_size_bytes();
             Require(bytes > 0);
-            void *buffer = nullptr;
-            Check(aclrtMalloc(&buffer, bytes, ACL_MEM_MALLOC_NORMAL_ONLY), "allocate intermediate");
-            try { recording.run->temporaries.push_back(buffer); }
-            catch (...) { aclrtFree(buffer); throw; }
+            void *buffer = AllocateArtifactTemporary(*recording.run, bytes);
             recording.tensors.emplace_back();
             init_tensor_from_create_info(recording.tensors.back(), info, buffer, bytes);
             recording.tensors.back().owner_task_id = creator;
@@ -171,11 +211,20 @@ TaskOutputTensors RecordSubmit(OrchContext *ctx, const MixedKernels &mixed, cons
     args.pack_scalars(scalars.data());
     recording.run->launches.emplace_back();
     auto &launch = recording.run->launches.back();
+    launch.inputs.resize(boundary.size());
+    for (size_t i = 0; i < boundary.size(); ++i) {
+        if (leaf.signature[i] != ArgDirection::IN) continue;
+        const auto &t = boundary[i];
+        const auto element = get_element_size(t.dtype);
+        size_t bytes = element;
+        for (uint32_t axis = 0; axis < t.ndims; ++axis) bytes *= t.shapes[axis];
+        launch.inputs[i] = {t.buffer.addr + t.start_offset * element, bytes, t.dtype};
+    }
     launch.function_id = id;
     launch.kernel = leaf.kernel;
     launch.blocks = blocks;
     RecordDependencies(recording, args, boundary, blocks);
-    PublishLaunch(launch, boundary, scalars);
+    PublishLaunch(recording.owner->stream, launch, boundary, scalars);
     outputs.set_task_id(task_id);
     return outputs;
 }

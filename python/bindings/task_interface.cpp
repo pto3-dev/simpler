@@ -3808,6 +3808,8 @@ NB_MODULE(_task_interface, m) {
         )
         .def("_static_graph_binding", &ChipWorker::static_graph_binding, nb::arg("run"),
              nb::call_guard<nb::gil_scoped_release>(), "Borrow stable static-root argument slots before composition.")
+        .def("_bind_peer_graph_input", &ChipWorker::bind_peer_graph_input, nb::arg("run"), nb::arg("window"),
+             nb::arg("received"), nb::arg("bytes"), nb::arg("source_arg"), nb::arg("timeout_ms"))
         .def("_recorded_graph_plan", &ChipWorker::recorded_graph_plan, nb::arg("run"),
              nb::call_guard<nb::gil_scoped_release>(), "Snapshot the immutable dependency plan of a prepared artifact.")
         .def("_prepare_dependency_graph", [](ChipWorker &self, const ChipWorkerNativeRun &run,
